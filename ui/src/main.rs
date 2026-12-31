@@ -276,6 +276,7 @@ struct MeUi {
     stats: Stats,
     last_poll: Instant,
     last_spawn: Instant,
+    spawn_found: bool,
     win_h: f32,
     scroll_to: Option<usize>,
     focus_input: bool,
@@ -304,6 +305,7 @@ impl MeUi {
             stats: Stats::default(),
             last_poll: Instant::now() - Duration::from_secs(5),
             last_spawn: Instant::now() - Duration::from_secs(10),
+            spawn_found: true,
             win_h: H_COMPACT,
             scroll_to: None,
             focus_input: false,
@@ -332,15 +334,21 @@ impl MeUi {
         }
         for c in cands {
             if c.is_file() {
-                let _ = std::process::Command::new(&c)
+                let ok = std::process::Command::new(&c)
                     .args(["serve", "--quiet"])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .spawn();
+                    .spawn()
+                    .is_ok();
+                self.spawn_found = ok;
+                if !ok {
+                    eprintln!("[me-ui] 无法启动 daemon: {}", c.display());
+                }
                 return;
             }
         }
+        self.spawn_found = false;
     }
 
     fn poll_stats(&mut self) {
@@ -366,6 +374,7 @@ impl MeUi {
         let journal = hv.get("journal_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
         let idx = std::fs::metadata(data_dir().join("index.bin")).map(|m| m.len()).unwrap_or(0);
         let disk = (idx + journal) as f64 / 1_048_576.0;
+        self.spawn_found = true;
         self.stats = Stats {
             entries: hv.get("entries").and_then(|x| x.as_u64()).unwrap_or(0),
             disk_mb: disk,
@@ -805,14 +814,26 @@ impl App for MeUi {
                     .gap(10.0)
                     .items_center()
                     .children(|ui| {
+                        let dot = if !st.daemon_ok {
+                            Color::hex(0xff453a)
+                        } else if st.rebuilding {
+                            Color::hex(0xffb020)
+                        } else {
+                            Color::hex(0x34c759)
+                        };
+                        ui.text("●").text_color(dot).text_size(10.0);
                         if !st.daemon_ok {
-                            ui.text(format_args!(
-                                "daemon 不可用：{} · 请确认 me serve 已启动",
-                                st.err
-                            ))
-                            .text_color(p.danger)
-                            .text_size(11.0)
-                            .truncate();
+                            if self.spawn_found {
+                                ui.text("索引服务未连接 · 正在自动启动…")
+                                    .text_color(p.muted)
+                                    .text_size(11.0)
+                                    .truncate();
+                            } else {
+                                ui.text("索引服务未连接 · 请手动运行 me serve --quiet")
+                                    .text_color(p.danger)
+                                    .text_size(11.0)
+                                    .truncate();
+                            }
                         } else {
                             if expanded && self.total > 0 {
                                 ui.row()
