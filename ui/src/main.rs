@@ -1,0 +1,808 @@
+//! me-ui: a very light native launcher for mac-everything (CPUI, CPU-rendered).
+//! Talks to the existing `me serve` daemon over the loopback HTTP API.
+
+use cpui::{
+    App, AppControl, Color, CursorIcon, IconName, Key, Options, Shortcut, Ui, Window,
+};
+use cpui_desktop::{Event as ScEvent, GlobalShortcuts, Tray, TrayEvent, TrayItem, TrayMenu};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const WIN_W: f32 = 700.0;
+const H_COMPACT: f32 = 94.0;
+const H_EXPANDED: f32 = 498.0;
+const ROW_H: f32 = 54.0;
+const LIST_H: f32 = 404.0;
+const LIMIT: usize = 200;
+
+fn data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("ME_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    PathBuf::from(home).join("Library/Application Support/mac-everything")
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+struct Endpoint {
+    port: u16,
+    token: String,
+}
+
+fn read_endpoint() -> Option<Endpoint> {
+    let raw = std::fs::read_to_string(data_dir().join("endpoint.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    Some(Endpoint {
+        port: v.get("port")?.as_u64()? as u16,
+        token: v.get("token")?.as_str()?.to_string(),
+    })
+}
+
+fn http_get(ep: &Endpoint, path: &str) -> Result<String, String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+        .map_err(|e| format!("connect: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        path, ep.token
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(4096);
+    s.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| "bad response".to_string())?;
+    if !head.starts_with("HTTP/1.1 200") {
+        let line = head.lines().next().unwrap_or("?");
+        return Err(line.to_string());
+    }
+    Ok(body.to_string())
+}
+
+#[derive(Clone, Default)]
+struct Hit {
+    name: String,
+    path: String,
+    kind: String,
+    size: u64,
+}
+
+fn parse_hits(body: &str) -> Option<(Vec<Hit>, u64, f64)> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let total = v.get("total")?.as_u64()?;
+    let took = v.get("took_ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let mut hits = Vec::new();
+    if let Some(arr) = v.get("hits").and_then(|h| h.as_array()) {
+        for h in arr {
+            hits.push(Hit {
+                name: h.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                path: h.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                kind: h.get("kind").and_then(|x| x.as_str()).unwrap_or("file").to_string(),
+                size: h.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+            });
+        }
+    }
+    Some((hits, total, took))
+}
+
+fn fmt_size(b: u64) -> String {
+    if b < 1024 {
+        format!("{} B", b)
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_int(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn open_path(path: &str, reveal: bool) {
+    let mut cmd = std::process::Command::new("open");
+    if reveal {
+        cmd.arg("-R");
+    }
+    cmd.arg(path);
+    let _ = cmd.spawn();
+}
+
+fn copy_text(text: &str) {
+    if let Ok(mut child) = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    panel: Color,
+    border: Color,
+    text: Color,
+    muted: Color,
+    faint: Color,
+    accent: Color,
+    accent_soft: Color,
+    row_sel: Color,
+    row_hover: Color,
+    row_sel_border: Color,
+    kbd: Color,
+    dir_fg: Color,
+    file_fg: Color,
+    link_fg: Color,
+    danger: Color,
+}
+
+impl Palette {
+    fn for_ui(ui: &Ui<'_>) -> Palette {
+        if ui.theme().is_dark() {
+            Palette {
+                panel: Color::hex(0x15181f),
+                border: Color::hex(0x2c303a),
+                text: Color::hex(0xf5f6f8),
+                muted: Color::hex(0x9aa3b2),
+                faint: Color::hex(0x5f6877),
+                accent: Color::hex(0x5aa7ff),
+                accent_soft: Color::hex(0x1b2a3f),
+                row_sel: Color::hex(0x1d2b3e),
+                row_hover: Color::hex(0x1c2029),
+                row_sel_border: Color::hex(0x365b88),
+                kbd: Color::hex(0x232833),
+                dir_fg: Color::hex(0xffc46b),
+                file_fg: Color::hex(0xb9c2d0),
+                link_fg: Color::hex(0x7fd6c7),
+                danger: Color::hex(0xff7373),
+            }
+        } else {
+            Palette {
+                panel: Color::hex(0xfbfbfd),
+                border: Color::hex(0xd9dde5),
+                text: Color::hex(0x1b1c1f),
+                muted: Color::hex(0x5f6673),
+                faint: Color::hex(0x9aa1ad),
+                accent: Color::hex(0x0a7cff),
+                accent_soft: Color::hex(0xe3eefc),
+                row_sel: Color::hex(0xe4effd),
+                row_hover: Color::hex(0xf1f3f6),
+                row_sel_border: Color::hex(0xa9cdf8),
+                kbd: Color::hex(0xe9ebef),
+                dir_fg: Color::hex(0xc77c0a),
+                file_fg: Color::hex(0x4a5361),
+                link_fg: Color::hex(0x0f8f7e),
+                danger: Color::hex(0xd64545),
+            }
+        }
+    }
+}
+
+struct Stats {
+    entries: u64,
+    disk_mb: f64,
+    mem_mb: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    rebuilding: bool,
+    daemon_ok: bool,
+    err: String,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats {
+            entries: 0,
+            disk_mb: 0.0,
+            mem_mb: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            rebuilding: false,
+            daemon_ok: false,
+            err: String::new(),
+        }
+    }
+}
+
+struct MeUi {
+    shortcuts: GlobalShortcuts,
+    tray: Option<Tray>,
+    tray_tried: bool,
+    query: String,
+    searched: String,
+    results: Vec<Hit>,
+    total: u64,
+    selected: usize,
+    last_ms: Option<f64>,
+    lat: Vec<f64>,
+    stats: Stats,
+    last_poll: Instant,
+    win_h: f32,
+    scroll_to: Option<usize>,
+    focus_input: bool,
+    menu_action: Option<(usize, u8)>,
+}
+
+impl MeUi {
+    fn new(shortcuts: GlobalShortcuts) -> MeUi {
+        MeUi {
+            shortcuts,
+            tray: None,
+            tray_tried: false,
+            query: String::new(),
+            searched: String::new(),
+            results: Vec::new(),
+            total: 0,
+            selected: 0,
+            last_ms: None,
+            lat: Vec::new(),
+            stats: Stats::default(),
+            last_poll: Instant::now() - Duration::from_secs(5),
+            win_h: H_COMPACT,
+            scroll_to: None,
+            focus_input: false,
+            menu_action: None,
+        }
+    }
+
+    fn poll_stats(&mut self) {
+        self.last_poll = Instant::now();
+        let Some(ep) = read_endpoint() else {
+            self.stats.daemon_ok = false;
+            self.stats.err = "无法读取 endpoint.json".into();
+            return;
+        };
+        let health = match http_get(&ep, "/health") {
+            Ok(b) => b,
+            Err(e) => {
+                self.stats.daemon_ok = false;
+                self.stats.err = e;
+                return;
+            }
+        };
+        let stats_body = http_get(&ep, "/stats").unwrap_or_default();
+        let hv: Value = serde_json::from_str(&health).unwrap_or(Value::Null);
+        let sv: Value = serde_json::from_str(&stats_body).unwrap_or(Value::Null);
+        let journal = hv.get("journal_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+        let idx = std::fs::metadata(data_dir().join("index.bin")).map(|m| m.len()).unwrap_or(0);
+        let disk = (idx + journal) as f64 / 1_048_576.0;
+        self.stats = Stats {
+            entries: hv.get("entries").and_then(|x| x.as_u64()).unwrap_or(0),
+            disk_mb: disk,
+            mem_mb: sv.get("footprint_mb").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            p50_ms: sv.get("p50_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            p95_ms: sv.get("p95_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            rebuilding: hv.get("rebuilding").and_then(|x| x.as_bool()).unwrap_or(false),
+            daemon_ok: true,
+            err: String::new(),
+        };
+    }
+
+    fn search(&mut self) {
+        self.searched = self.query.clone();
+        let Some(ep) = read_endpoint() else {
+            self.stats.daemon_ok = false;
+            self.stats.err = "无法读取 endpoint.json".into();
+            self.results.clear();
+            self.total = 0;
+            return;
+        };
+        let q = self.query.trim();
+        if q.is_empty() {
+            self.results.clear();
+            self.total = 0;
+            self.selected = 0;
+            self.last_ms = None;
+            return;
+        }
+        let path = format!("/search?limit={}&q={}", LIMIT, pct_encode(q));
+        match http_get(&ep, &path) {
+            Ok(body) => {
+                if let Some((hits, total, took)) = parse_hits(&body) {
+                    self.results = hits;
+                    self.total = total;
+                    self.selected = 0;
+                    self.last_ms = Some(took);
+                    self.lat.push(took);
+                    if self.lat.len() > 60 {
+                        self.lat.remove(0);
+                    }
+                    self.stats.daemon_ok = true;
+                }
+            }
+            Err(e) => {
+                self.stats.daemon_ok = false;
+                self.stats.err = e;
+            }
+        }
+    }
+
+    fn lat_pct(&self, p: f64) -> f64 {
+        if self.lat.len() < 2 {
+            return self.last_ms.unwrap_or(0.0);
+        }
+        let mut v = self.lat.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let i = ((v.len() as f64 - 1.0) * p).round() as usize;
+        v[i.min(v.len() - 1)]
+    }
+
+    fn do_open(&mut self, idx: usize, reveal: bool) {
+        if let Some(h) = self.results.get(idx) {
+            open_path(&h.path, reveal);
+        }
+    }
+
+    fn run_menu_action(&mut self) {
+        if let Some((idx, act)) = self.menu_action.take() {
+            let Some(h) = self.results.get(idx).cloned() else { return };
+            match act {
+                1 => self.do_open(idx, false),
+                2 => self.do_open(idx, true),
+                3 => copy_text(&h.path),
+                _ => {}
+            }
+        }
+    }
+
+    fn toggle_visibility(&mut self, app: &mut AppControl<'_>) {
+        if app.is_window_visible(Window::MAIN) {
+            app.hide_window(Window::MAIN);
+        } else {
+            app.show_window(Window::MAIN);
+            app.focus_window(Window::MAIN);
+            self.focus_input = true;
+        }
+    }
+}
+
+fn tray_icon() -> cpui::Bitmap {
+    // 32x32 template icon: lens ring + handle + bolt, black + alpha only.
+    let mut px = vec![0u8; 32 * 32 * 4];
+    let mut put = |x: i32, y: i32, a: u8| {
+        if (0..32).contains(&x) && (0..32).contains(&y) {
+            let i = ((y * 32 + x) * 4) as usize;
+            px[i] = 0;
+            px[i + 1] = 0;
+            px[i + 2] = 0;
+            px[i + 3] = a;
+        }
+    };
+    for y in 0..32 {
+        for x in 0..32 {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let dx = fx - 12.8;
+            let dy = fy - 12.3;
+            let d = (dx * dx + dy * dy).sqrt();
+            let mut on = (d - 8.4).abs() <= 1.9;
+            // handle
+            let hx = fx - 20.2;
+            let hy = fy - 19.7;
+            if hx > 0.0 && hy > 0.0 && (hx - hy).abs() < 2.0 && hx < 10.0 && hy < 10.0 {
+                on = true;
+            }
+            // bolt (simple polygon around center)
+            let bx = fx - 12.8;
+            let by = fy - 12.3;
+            if (bx > -1.6 && bx < 2.4 && by > -5.2 && by < 1.2 && bx < 0.6 - by * 0.25)
+                || (bx > -2.6 && bx < 1.2 && by > -1.2 && by < 5.4 && bx > 0.4 - by * 0.25)
+            {
+                on = true;
+            }
+            if on {
+                let i = ((y * 32 + x) * 4) as usize;
+                px[i + 3] = 255;
+            }
+        }
+    }
+    cpui::Bitmap::from_rgba(32, 32, px).expect("bitmap")
+}
+
+impl App for MeUi {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.shortcuts.wake_with(app.waker());
+        let evs: Vec<ScEvent> = self.shortcuts.events().collect();
+        for ev in evs {
+            if let ScEvent::Pressed(_) = ev {
+                self.toggle_visibility(app);
+            }
+        }
+        if !self.tray_tried {
+            self.tray_tried = true;
+            if let Ok(tray) = Tray::new("com.maceverything.ui", &tray_icon()) {
+                tray.wake_with(app.waker());
+                tray.set_tooltip("mac-everything");
+                tray.set_menu(
+                    &TrayMenu::new()
+                        .item(TrayItem::new("open", "打开搜索"))
+                        .item(TrayItem::new("rebuild", "重建索引"))
+                        .separator()
+                        .item(TrayItem::new("quit", "退出界面")),
+                );
+                self.tray = Some(tray);
+            }
+        }
+        let mut tray_events = Vec::new();
+        if let Some(t) = self.tray.as_ref() {
+            tray_events.extend(t.events());
+        }
+        for ev in tray_events {
+            match ev {
+                TrayEvent::Clicked => {
+                    app.show_window(Window::MAIN);
+                    app.focus_window(Window::MAIN);
+                    self.focus_input = true;
+                }
+                TrayEvent::Menu(id) if id == "open" => {
+                    app.show_window(Window::MAIN);
+                    app.focus_window(Window::MAIN);
+                    self.focus_input = true;
+                }
+                TrayEvent::Menu(id) if id == "rebuild" => {
+                    if let Some(ep) = read_endpoint() {
+                        let _ = http_get(&ep, "/rebuild");
+                    }
+                }
+                TrayEvent::Menu(id) if id == "quit" => app.quit(),
+                _ => {}
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let p = Palette::for_ui(ui);
+        if self.last_poll.elapsed() >= Duration::from_millis(1000) {
+            self.poll_stats();
+        }
+        // Empty query -> compact window; non-empty -> results area expands.
+        let expanded = !self.query.trim().is_empty();
+        let want_h = if expanded { H_EXPANDED } else { H_COMPACT };
+        if (want_h - self.win_h).abs() > 0.5 {
+            ui.set_window_size(WIN_W, want_h);
+            self.win_h = want_h;
+        }
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .bg(p.panel)
+            .rounded(16.0)
+            .border(1.0, p.border)
+            .children(|ui| {
+                // ---------- search row ----------
+                ui.row()
+                    .w_fill()
+                    .h(60.0)
+                    .px(14.0)
+                    .gap(10.0)
+                    .items_center()
+                    .children(|ui| {
+                        let _ = ui.icon(IconName::Search).text_color(p.accent);
+                        let input = ui
+                            .text_input(&mut self.query)
+                            .placeholder("搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config")
+                            .w_fill()
+                            .h(40.0)
+                            .unframed()
+                            .autofocus()
+                            .response();
+                        if input.changed() {
+                            self.search();
+                        }
+                        if input.submitted() && !self.results.is_empty() {
+                            self.do_open(self.selected, false);
+                        }
+                        if input.secondary_clicked() {
+                            // keep default text menu
+                        }
+                        // key badge on the right
+                        ui.row().gap(4.0).items_center().children(|ui| {
+                            ui.text("⌥").text_size(11.0).text_color(p.faint);
+                            ui.row()
+                                .px(5.0)
+                                .py(1.0)
+                                .rounded(4.0)
+                                .bg(p.kbd)
+                                .children(|ui| {
+                                    ui.text("Space").text_size(10.0).text_color(p.muted);
+                                });
+                        });
+                    });
+
+                // ---------- results ----------
+                if expanded {
+                    ui.column().w_fill().h(0.5).bg(p.border);
+                    if self.results.is_empty() {
+                        ui.column()
+                            .w_fill()
+                            .h(LIST_H)
+                            .items_center()
+                            .justify_center()
+                            .gap(6.0)
+                            .children(|ui| {
+                                ui.text("没有找到匹配项").text_color(p.text).text_size(15.0);
+                                ui.text("换个关键词，或去掉筛选条件试试")
+                                    .text_color(p.muted)
+                                    .text_size(12.0);
+                            });
+                    } else {
+                        let selected = self.selected.min(self.results.len() - 1);
+                        let results = &self.results;
+                        let mut clicked: Option<usize> = None;
+                        let mut hovered: Option<usize> = None;
+                        let mut menu_action: Option<(usize, u8)> = None;
+                        let list_resp = ui
+                            .list(results.len())
+                            .row_height(ROW_H)
+                            .h(LIST_H)
+                            .fill()
+                            .scroll_smooth()
+                            .show(|ui, i| {
+                                let it = &results[i];
+                                let is_sel = i == selected;
+                                let bg = if is_sel { p.row_sel } else { p.panel };
+                                let (_, row) = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(ROW_H)
+                                    .px(10.0)
+                                    .gap(10.0)
+                                    .items_center()
+                                    .rounded(10.0)
+                                    .bg(bg)
+                                    .border(1.0, if is_sel { p.row_sel_border } else { p.panel })
+                                    .hover(|s| s.bg(if is_sel { p.row_sel } else { p.row_hover }))
+                                    .children_with_response(|ui| {
+                                        let (icon, fg) = match it.kind.as_str() {
+                                            "dir" => (IconName::Folder, p.dir_fg),
+                                            "link" => (IconName::FileSearch, p.link_fg),
+                                            _ => (IconName::FileText, p.file_fg),
+                                        };
+                                        ui.row()
+                                            .w(32.0)
+                                            .h(32.0)
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(8.0)
+                                            .bg(p.kbd)
+                                            .children(|ui| {
+                                                ui.icon(icon).text_color(fg);
+                                            });
+                                        ui.column()
+                                            .w_fill()
+                                            .gap(1.0)
+                                            .children(|ui| {
+                                                ui.text(&it.name)
+                                                    .text_color(p.text)
+                                                    .text_size(14.0)
+                                                    .font_semibold();
+                                                let dir = it
+                                                    .path
+                                                    .rsplit_once('/')
+                                                    .map(|(d, _)| d)
+                                                    .unwrap_or("");
+                                                ui.text(dir)
+                                                    .text_color(p.muted)
+                                                    .text_size(11.0)
+                                                    .truncate();
+                                            });
+                                        ui.column()
+                                            .items_center()
+                                            .gap(1.0)
+                                            .children(|ui| {
+                                                let meta = if it.kind == "file" {
+                                                    fmt_size(it.size)
+                                                } else if it.kind == "dir" {
+                                                    "文件夹".to_string()
+                                                } else {
+                                                    "替身".to_string()
+                                                };
+                                                ui.text(meta)
+                                                    .text_color(p.muted)
+                                                    .text_size(11.0)
+                                                    .mono();
+                                            });
+                                    });
+                                if row.hovered() {
+                                    hovered = Some(i);
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if row.clicked() {
+                                    clicked = Some(i);
+                                }
+                                if let Some(act) = ui.context_menu(&row).children(|ui| {
+                                    let mut a = 0u8;
+                                    if ui.menu_item("打开").clicked() {
+                                        a = 1;
+                                    }
+                                    if ui.menu_item("在 Finder 中显示").clicked() {
+                                        a = 2;
+                                    }
+                                    if ui.menu_item("复制路径").clicked() {
+                                        a = 3;
+                                    }
+                                    if a != 0 {
+                                        Some(a)
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    if let Some(a) = act {
+                                        menu_action = Some((i, a));
+                                    }
+                                }
+                            });
+                        if let Some(sel) = self.scroll_to.take() {
+                            ui.scroll_to_row(&list_resp, sel);
+                        }
+                        if let Some(h) = hovered {
+                            if h != self.selected {
+                                self.selected = h;
+                            }
+                        }
+                        if let Some(c) = clicked {
+                            self.selected = c;
+                            self.do_open(c, false);
+                        }
+                        if let Some((i, a)) = menu_action {
+                            self.selected = i;
+                            self.menu_action = Some((i, a));
+                        }
+                    }
+                }
+
+                // ---------- status bar ----------
+                ui.column().w_fill().h(0.5).bg(p.border);
+                let st = &self.stats;
+                ui.row()
+                    .w_fill()
+                    .h(33.0)
+                    .px(12.0)
+                    .gap(10.0)
+                    .items_center()
+                    .children(|ui| {
+                        if expanded && self.total > 0 {
+                            ui.row()
+                                .px(6.0)
+                                .py(1.0)
+                                .rounded(5.0)
+                                .bg(p.accent_soft)
+                                .children(|ui| {
+                                    ui.text(format_args!("匹配 {} 条", fmt_int(self.total)))
+                                        .text_color(p.accent)
+                                        .text_size(11.0)
+                                        .font_semibold();
+                                });
+                        }
+                        if !st.daemon_ok {
+                            ui.text(format_args!(
+                                "daemon 不可用：{} · 请确认 me serve 已启动",
+                                st.err
+                            ))
+                            .text_color(p.danger)
+                            .text_size(11.0);
+                        } else {
+                            let item = |ui: &mut Ui<'_>, k: &str, v: String| {
+                                ui.row().gap(4.0).items_center().children(|ui| {
+                                    ui.text(k).text_color(p.faint).text_size(11.0);
+                                    ui.text(v).text_color(p.text).text_size(11.0).mono();
+                                });
+                            };
+                            item(ui, "索引", format!("{} 条", fmt_int(st.entries)));
+                            item(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
+                            item(ui, "内存", format!("{:.1} MB", st.mem_mb));
+                            ui.row().gap(4.0).items_center().children(|ui| {
+                                ui.text("耗时").text_color(p.faint).text_size(11.0);
+                                match self.last_ms {
+                                    Some(ms) => ui
+                                        .text(format_args!("{:.2} ms", ms))
+                                        .text_color(p.accent)
+                                        .text_size(11.0)
+                                        .mono(),
+                                    None => ui.text("—").text_color(p.muted).text_size(11.0),
+                                };
+                                ui.text(format_args!(
+                                    "p50 {:.2} · p95 {:.2}",
+                                    self.lat_pct(0.5),
+                                    self.lat_pct(0.95)
+                                ))
+                                .text_color(p.muted)
+                                .text_size(11.0)
+                                .mono();
+                            });
+                            if st.rebuilding {
+                                ui.text("后台重建中…")
+                                    .text_color(p.accent)
+                                    .text_size(11.0);
+                            }
+                        }
+                        ui.spacer();
+                        ui.text("↑↓ 选择 · ↵ 打开 · esc 收起")
+                            .text_color(p.faint)
+                            .text_size(10.5);
+                    });
+            });
+
+        if self.focus_input {
+            self.focus_input = false;
+        }
+        // ---------- keyboard ----------
+        if ui.key_pressed(Key::Escape) {
+            ui.hide_window();
+        }
+        if !self.results.is_empty() {
+            if ui.key_pressed(Key::Down) {
+                if self.selected + 1 < self.results.len() {
+                    self.selected += 1;
+                    self.scroll_to = Some(self.selected);
+                }
+            }
+            if ui.key_pressed(Key::Up) {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                    self.scroll_to = Some(self.selected);
+                }
+            }
+            if ui.key_pressed(Key::Enter) {
+                self.do_open(self.selected, false);
+            }
+        }
+        self.run_menu_action();
+    }
+}
+
+fn main() -> Result<(), cpui::Error> {
+    let shortcuts = GlobalShortcuts::new("com.maceverything.ui")
+        .expect("global shortcuts (must be created on the main thread)");
+    let sc = Shortcut::parse("alt-space")
+        .or_else(|| Shortcut::parse("alt-option-space"))
+        .or_else(|| Shortcut::parse("ctrl-alt-space"))
+        .expect("shortcut");
+    if let Err(e) = shortcuts.register(sc, "呼出 mac-everything 搜索") {
+        eprintln!("[me-ui] register alt-space failed ({e}); trying ctrl-alt-space");
+        let alt = Shortcut::parse("ctrl-alt-space").expect("shortcut");
+        if let Err(e2) = shortcuts.register(alt, "呼出 mac-everything 搜索") {
+            eprintln!("[me-ui] register fallback failed: {e2}");
+        }
+    }
+    let options = Options::new("mac-everything")
+        .app_id("com.maceverything.ui")
+        .size(WIN_W, H_COMPACT)
+        .centered()
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(true)
+        .visible(true);
+    cpui::run(options, MeUi::new(shortcuts))
+}
