@@ -638,7 +638,7 @@ impl App for MeUi {
                             .text_input(&mut self.query)
                             .placeholder("搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config")
                             .w_fill()
-                            .h(40.0)
+                            .h(44.0)
                             .unframed()
                             .autofocus()
                             .response();
@@ -968,8 +968,10 @@ fn main() -> Result<(), cpui::Error> {
     let label = registered.as_deref().map(shortcut_label).unwrap_or_default();
     let mut dark_theme = cpui::Theme::dark();
     dark_theme.muted_foreground = Color::hex(0x636b78);
+    dark_theme.font_size = 20.0;
     let mut light_theme = cpui::Theme::light();
     light_theme.muted_foreground = Color::hex(0x9aa1ad);
+    light_theme.font_size = 20.0;
     let options = Options::new("mac-everything")
         .themes(light_theme, dark_theme)
         .app_id("com.maceverything.ui")
