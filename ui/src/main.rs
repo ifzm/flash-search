@@ -275,6 +275,7 @@ struct MeUi {
     lat: Vec<f64>,
     stats: Stats,
     last_poll: Instant,
+    last_spawn: Instant,
     win_h: f32,
     scroll_to: Option<usize>,
     focus_input: bool,
@@ -302,10 +303,43 @@ impl MeUi {
             lat: Vec::new(),
             stats: Stats::default(),
             last_poll: Instant::now() - Duration::from_secs(5),
+            last_spawn: Instant::now() - Duration::from_secs(10),
             win_h: H_COMPACT,
             scroll_to: None,
             focus_input: false,
             menu_action: None,
+        }
+    }
+
+    fn try_spawn_daemon(&mut self) {
+        if self.last_spawn.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.last_spawn = Instant::now();
+        let exe = std::env::current_exe().ok();
+        let mut cands: Vec<PathBuf> = Vec::new();
+        if let Ok(b) = std::env::var("ME_BIN") {
+            cands.push(PathBuf::from(b));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            cands.push(PathBuf::from(home).join(".local/bin/me"));
+        }
+        if let Some(e) = exe.as_ref() {
+            // ui/target/release/me-ui -> <repo>/target/release/me
+            if let Some(repo) = e.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                cands.push(repo.join("target/release/me"));
+            }
+        }
+        for c in cands {
+            if c.is_file() {
+                let _ = std::process::Command::new(&c)
+                    .args(["serve", "--quiet"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                return;
+            }
         }
     }
 
@@ -314,6 +348,7 @@ impl MeUi {
         let Some(ep) = read_endpoint() else {
             self.stats.daemon_ok = false;
             self.stats.err = "无法读取 endpoint.json".into();
+            self.try_spawn_daemon();
             return;
         };
         let health = match http_get(&ep, "/health") {
@@ -321,6 +356,7 @@ impl MeUi {
             Err(e) => {
                 self.stats.daemon_ok = false;
                 self.stats.err = e;
+                self.try_spawn_daemon();
                 return;
             }
         };
@@ -347,6 +383,7 @@ impl MeUi {
             self.stats.err = "无法读取 endpoint.json".into();
             self.results.clear();
             self.total = 0;
+            self.try_spawn_daemon();
             return;
         };
         let q = self.query.trim();
