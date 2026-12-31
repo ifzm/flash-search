@@ -197,7 +197,7 @@ pub fn maybe_rotate_journal(shared: &Arc<Shared>) {
     segs.push((next, dst));
     let overlay_big = {
         let ov = shared.overlay.read().unwrap();
-        ov.entries.len() > 100_000 || ov.names.len() > 60_000
+        ov.entries.len() > 60_000 || ov.names.len() > 40_000
     };
     drop(j);
     if archived > journal_archive_limit() || overlay_big {

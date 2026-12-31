@@ -219,14 +219,12 @@ fn process_events(shared: &Arc<Shared>, events: Vec<(Vec<u8>, u32, u64)>) {
         }
         return;
     }
-    let n_events = events.len();
     apply_batch(shared, &events);
     crate::server::maybe_rotate_journal(shared);
-    if n_events >= 32 {
-        // Return allocator pages cached by the per-directory diff maps after a
-        // burst instead of letting them sit in the resident footprint.
-        crate::index::release_free_pages();
-    }
+    // Always advise the allocator after applying a batch: a single FSEvents
+    // event can relist a directory with thousands of children, so counting
+    // event paths under-detects burst allocations.
+    crate::index::release_free_pages();
     if max_id > 0 {
         shared.last_event_id.store(max_id, Ordering::Relaxed);
         let now = std::time::SystemTime::now()
