@@ -908,9 +908,10 @@ impl App for MeUi {
                         }
                         // key badge on the right
                         ui.row()
-                            .px(6.0)
-                            .py(2.0)
-                            .rounded(5.0)
+                            .h(28.0)
+                            .px(8.0)
+                            .items_center()
+                            .rounded(7.0)
                             .bg(p.kbd)
                             .children(|ui| {
                                 ui.text(if self.shortcut_label.is_empty() {
