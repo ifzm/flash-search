@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use crate::index::{LiveIndex, KIND_DIR, KIND_FILE, KIND_LINK};
+use crate::ngram::GramView;
 
 #[derive(Clone, Debug)]
 pub struct Term {
@@ -479,7 +480,7 @@ fn scan_one_term(
     }
 }
 
-pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
+pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
     let t0 = Instant::now();
     let mut res = SearchResult::default();
 
@@ -539,7 +540,7 @@ pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
     let anchor = q
         .terms
         .iter()
-        .filter(|t| !t.negate && !t.prefix && !t.suffix)
+        .filter(|t| !t.negate)
         .max_by_key(|t| t.text.len());
 
     let mut cands: Vec<u64> = Vec::new();
@@ -606,19 +607,59 @@ pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
         };
         match anchor {
             Some(a) => {
-                let mut ids: Vec<u32> = Vec::new();
-                index.scan_arena(&a.text, &mut ids);
-                res.names_scanned = ids.len() as u64;
-                for id in ids {
-                    push(id);
+                if a.text.len() >= 2 {
+                    // n-gram candidates (all names containing the anchor) +
+                    // overlay names; same set the full arena scan would yield.
+                    let afinder = memchr::memmem::Finder::new(&a.text);
+                    let mut ids = posting_candidates(&index.base.gram, &a.text, &mut |id| {
+                        afinder.find(index.base.name_bytes(id)).is_some()
+                    });
+                    ids.extend(overlay_literal_ids(index, &a.text));
+                    res.names_scanned = ids.len() as u64;
+                    for id in ids {
+                        push(id);
+                    }
+                } else {
+                    let mut ids: Vec<u32> = Vec::new();
+                    index.scan_arena(&a.text, &mut ids);
+                    res.names_scanned = ids.len() as u64;
+                    for id in ids {
+                        push(id);
+                    }
                 }
             }
             None => {
-                let total = index.n_names() as u32;
-                for id in 0..total {
-                    push(id);
+                if q.terms.is_empty() && !q.exts.is_empty() {
+                    // pure extension filter: walk the extension postings instead
+                    // of every name in the index.
+                    let mut ids: Vec<u32> = Vec::new();
+                    let mut tmp: Vec<u32> = Vec::new();
+                    for e in &q.exts {
+                        if index.base.gram.ext_postings(e, &mut tmp) {
+                            ids.extend_from_slice(&tmp);
+                        }
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let bn = index.ov.base_n_names;
+                    let total = index.ov.names.len();
+                    for local in 0..total {
+                        let gid = bn + local as u32;
+                        if ext_matches(index.name_bytes(gid), &q.exts) {
+                            ids.push(gid);
+                        }
+                    }
+                    res.names_scanned = ids.len() as u64;
+                    for id in ids {
+                        push(id);
+                    }
+                } else {
+                    let total = index.n_names() as u32;
+                    for id in 0..total {
+                        push(id);
+                    }
+                    res.names_scanned = total as u64;
                 }
-                res.names_scanned = total as u64;
             }
         }
     }
@@ -626,35 +667,12 @@ pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
 
     let has_entry_filters = q.kind.is_some() || q.in_path.is_some();
     if !has_entry_filters {
-        // Exact total without visiting every entry: CSR counts per matched
-        // name, minus tombstones whose name still matches the query.
+        // Exact live total over matched names: base CSR count plus the
+        // overlay's per-name delta (additions minus tombstones).
         let mut total: i64 = 0;
         for &k in &cands {
             let id = (k & 0xFF_FFFF) as u32;
-            if id < index.ov.base_n_names {
-                total += index.base.base_count(id) as i64;
-            }
-            if !index.ov.extra_entries.is_empty() {
-                if let Some(v) = index.ov.extra_entries.get(&id) {
-                    total += v.len() as i64;
-                }
-            }
-        }
-        if index.ov.deleted_base.iter().any(|&w| w != 0) {
-            for eid in index.ov.iter_deleted_base() {
-                let nid = index.base.entries[eid as usize].name;
-                if name_matches(index, q, nid) {
-                    total -= 1;
-                }
-            }
-        }
-        if index.ov.deleted_added.iter().any(|&w| w != 0) {
-            for eid in index.ov.iter_deleted_added() {
-                let nid = index.ov.entries[(eid - index.ov.base_n_entries) as usize].name;
-                if name_matches(index, q, nid) {
-                    total -= 1;
-                }
-            }
+            total += index.live_count(id);
         }
         res.total = total.max(0) as u64;
 
@@ -739,4 +757,499 @@ fn ext_matches(name: &[u8], exts: &[Vec<u8>]) -> bool {
     };
     let ext = &name[dot + 1..];
     exts.iter().any(|e| eq_ic(ext, e))
+}
+
+// ---------------------------------------------------------------------------
+// v4 engine: n-gram postings + frequent-gram answer slots
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn key_id(k: u64) -> u32 {
+    (k & 0xFF_FFFF) as u32
+}
+
+#[inline]
+fn key_score(k: u64) -> u32 {
+    (k >> 40) as u32
+}
+
+#[inline]
+fn score_at(name: &[u8], pos: usize, tlen: usize) -> u32 {
+    let base = if pos == 0 {
+        if name.len() == tlen {
+            1200
+        } else {
+            1000
+        }
+    } else if !is_word_byte(name[pos - 1]) {
+        700
+    } else {
+        400
+    };
+    base + 64u32.saturating_sub(name.len() as u32)
+}
+
+fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut out = Vec::with_capacity(small.len());
+    let mut j = 0usize;
+    for &v in small {
+        while j < big.len() && big[j] < v {
+            j += 1;
+        }
+        if j >= big.len() {
+            break;
+        }
+        if big[j] == v {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// All base name ids whose blob (name or pinyin string, depending on `gram`)
+/// contains `t`, ascending. `t.len() >= 2`; empty when a gram is missing.
+/// For 4+ byte terms, stored 4-gram postings are preferred (sharper lists);
+/// otherwise both trigrams of the window are used, which keeps the candidate
+/// set a superset of the true matches.
+fn posting_candidates_raw(gram: &GramView, t: &[u8]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let tl = t.len();
+    if tl == 2 {
+        let key = ((t[0] as u16) << 8) | t[1] as u16;
+        gram.bi_postings(key, &mut out);
+    } else if tl == 3 {
+        let k = ((t[0] as u32) << 16) | ((t[1] as u32) << 8) | t[2] as u32;
+        if !gram.tri_postings(k, &mut out) {
+            return out;
+        }
+    } else if tl >= 4 {
+        let mut qkeys: Vec<u32> = Vec::new();
+        let mut tkeys: Vec<u32> = Vec::new();
+        for w in t.windows(4) {
+            let k4 = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+            if gram.quad_keys.binary_search(&k4).is_ok() {
+                qkeys.push(k4);
+            } else {
+                tkeys.push(((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32);
+                tkeys.push(((w[1] as u32) << 16) | ((w[2] as u32) << 8) | w[3] as u32);
+            }
+        }
+        qkeys.sort_unstable();
+        qkeys.dedup();
+        tkeys.sort_unstable();
+        tkeys.dedup();
+        let mut lists: Vec<Vec<u32>> = Vec::with_capacity(qkeys.len() + tkeys.len());
+        for k in &tkeys {
+            let mut l = Vec::new();
+            if !gram.tri_postings(*k, &mut l) {
+                return out; // a trigram never occurs => no match
+            }
+            lists.push(l);
+        }
+        for k in &qkeys {
+            let mut l = Vec::new();
+            if gram.quad_postings(*k, &mut l) {
+                lists.push(l);
+            }
+        }
+        if lists.is_empty() {
+            return out;
+        }
+        lists.sort_unstable_by_key(|l| l.len());
+        let mut cur = lists.remove(0);
+        for other in &lists {
+            if cur.is_empty() {
+                break;
+            }
+            cur = intersect_sorted(&cur, other);
+        }
+        out = cur;
+    } else {
+        return out;
+    }
+    out
+}
+
+#[inline]
+fn posting_candidates(gram: &GramView, t: &[u8], verify: &mut dyn FnMut(u32) -> bool) -> Vec<u32> {
+    let mut out = posting_candidates_raw(gram, t);
+    out.retain(|&id| verify(id));
+    out
+}
+
+/// Lowercased-name ids of overlay names containing `t` (ascending).
+fn overlay_literal_ids(index: &LiveIndex<'_>, t: &[u8]) -> Vec<u32> {
+    let ov = index.ov;
+    let mut out = Vec::new();
+    if ov.arena.is_empty() || t.is_empty() {
+        return out;
+    }
+    let finder = memchr::memmem::Finder::new(t);
+    let bn = ov.base_n_names;
+    let mut last = u32::MAX;
+    for o in finder.find_iter(&ov.arena) {
+        let local = ov.arena_off.partition_point(|&x| x as usize <= o) - 1;
+        let gid = bn + local as u32;
+        if gid != last {
+            last = gid;
+            out.push(gid);
+        }
+    }
+    out
+}
+
+/// Overlay names whose pinyin initials contain `t` (ascending).
+fn overlay_py_ids(index: &LiveIndex<'_>, t: &[u8], out: &mut Vec<u32>) {
+    let ov = index.ov;
+    if ov.py_arena.is_empty() {
+        return;
+    }
+    let finder = memchr::memmem::Finder::new(t);
+    let bn = ov.base_n_names;
+    let mut last = u32::MAX;
+    for o in finder.find_iter(&ov.py_arena) {
+        let local = ov.py_off.partition_point(|&x| x as usize <= o) - 1;
+        let gid = bn + local as u32;
+        if gid != last {
+            last = gid;
+            out.push(gid);
+        }
+    }
+}
+
+/// Sum of live-count deltas for names changed by the overlay that the query
+/// matches: literally, or through pinyin initials for ASCII-letter terms.
+/// Combined with the base totals (literal + pinyin - overlap), this yields the
+/// exact number of live entries the query matches.
+fn delta_adjust(index: &LiveIndex<'_>, t: &[u8], alpha: bool) -> i64 {
+    let ov = index.ov;
+    if ov.delta.is_empty() {
+        return 0;
+    }
+    let finder = memchr::memmem::Finder::new(t);
+    let mut adj = 0i64;
+    for (&nid, &d) in &ov.delta {
+        if d == 0 {
+            continue;
+        }
+        let mut hit = finder.find(index.name_bytes(nid)).is_some();
+        if !hit && alpha {
+            let py = index.py_bytes(nid);
+            hit = !py.is_empty() && finder.find(py).is_some();
+        }
+        if hit {
+            adj += d;
+        }
+    }
+    adj
+}
+
+
+/// Delta adjustment for `^prefix` queries (names starting with `term`).
+fn delta_adjust_prefix(index: &LiveIndex<'_>, term: &[u8]) -> i64 {
+    let ov = index.ov;
+    if ov.delta.is_empty() {
+        return 0;
+    }
+    let mut adj = 0i64;
+    for (&nid, &d) in &ov.delta {
+        if d == 0 {
+            continue;
+        }
+        if index.name_bytes(nid).starts_with(term) {
+            adj += d;
+        }
+    }
+    adj
+}
+
+/// `^prefix` single-term query: names starting with the prefix form a
+/// contiguous range in `lc_sorted`, so ranking only touches that range.
+fn search_prefix_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> SearchResult {
+    let t0 = Instant::now();
+    let mut res = SearchResult::default();
+    let base = index.base;
+    let tl = term.len();
+    let (lo, hi) = base.lc_range(term);
+    let mut total: i64 = (base.lc_count[hi] - base.lc_count[lo]) as i64;
+
+    let mut keys: Vec<u64> = Vec::with_capacity(hi - lo + 8);
+    // Legacy score for a prefix-flagged term: 900 + length bonus.
+    let score_of = |len: usize| 900u32 + 64u32.saturating_sub(len as u32);
+    for i in lo..hi {
+        let id = base.lc_sorted[i];
+        let len = (base.arena_off[id as usize + 1] - base.arena_off[id as usize] - 1) as usize;
+        keys.push(pack_key(score_of(len), len, id));
+    }
+    // overlay names starting with the prefix
+    let bn = index.ov.base_n_names;
+    for local in 0..index.ov.names.len() as u32 {
+        let name = index.ov.name_bytes(local);
+        if name.starts_with(term) {
+            let gid = bn + local;
+            keys.push(pack_key(score_of(name.len()), name.len(), gid));
+        }
+    }
+    total += delta_adjust_prefix(index, term);
+    res.total = total.max(0) as u64;
+    res.names_matched = keys.len() as u64;
+
+    if keys.len() > 4096 {
+        let k = keys.len() - 4096;
+        keys.select_nth_unstable(k);
+        keys.drain(..k);
+    }
+    keys.sort_unstable();
+    for &k in keys.iter().rev() {
+        if res.hits.len() >= limit {
+            break;
+        }
+        let id = key_id(k);
+        let score = key_score(k);
+        for &eid in index.entries_for_name(id).iter() {
+            if res.hits.len() >= limit {
+                break;
+            }
+            if let Some(e) = index.entry(eid) {
+                res.hits.push(Hit {
+                    path: index.path_of(eid),
+                    name: index.name_str(id).to_string(),
+                    kind: e.kind,
+                    size: e.size,
+                    mtime: e.mtime,
+                    score,
+                });
+            }
+        }
+    }
+    res.took_ns = t0.elapsed().as_nanos();
+    res
+}
+
+fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<SearchResult> {
+    if q.terms.len() != 1 {
+        return None;
+    }
+    let t = &q.terms[0];
+    if t.negate || t.text.is_empty() || !q.exts.is_empty() || q.kind.is_some() || q.in_path.is_some()
+    {
+        return None;
+    }
+    if t.prefix && !t.suffix {
+        return Some(search_prefix_term(index, &t.text, limit));
+    }
+    if t.prefix || t.suffix {
+        return None;
+    }
+    Some(search_single_term(index, &t.text, limit))
+}
+
+
+/// Single positive free-text term, no filters. Literal matches come from the
+/// accel slot (1..=4 byte frequent grams) or from posting intersection;
+/// pinyin initials come from the second gram index. Ranked by the same packed
+/// key the legacy engine produces, so results are identical.
+fn search_single_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> SearchResult {
+    let t0 = Instant::now();
+    let mut res = SearchResult::default();
+    let tl = term.len();
+    let base = index.base;
+    let gram = &base.gram;
+    let alpha = term.iter().all(|b| b.is_ascii_lowercase());
+    let finder = memchr::memmem::Finder::new(term);
+
+    let mut keys: Vec<u64> = Vec::with_capacity(512);
+    let mut lit_total: i64 = 0;
+    let mut lit_all: Option<Vec<u32>> = None;
+
+    // ---- literal matches in the base index -------------------------------
+    let lit_slot = if tl <= 4 { gram.slot_for_term(term) } else { None };
+    if let Some(slot) = lit_slot {
+        lit_total = gram.slot_total(slot) as i64;
+        // Accel lists are already grouped by the tier of the first occurrence
+        // and sorted by rank, so the score is arithmetic — no substring search
+        // per candidate.
+        let mut ids = Vec::new();
+        for tier in 0..3 {
+            ids.clear();
+            gram.slot_tier_ids(slot, tier, &mut ids);
+            for &id in &ids {
+                let len =
+                    (base.arena_off[id as usize + 1] - base.arena_off[id as usize] - 1) as usize;
+                let base_score = match tier {
+                    0 => {
+                        if len == tl {
+                            1200
+                        } else {
+                            1000
+                        }
+                    }
+                    1 => 700,
+                    _ => 400,
+                };
+                keys.push(pack_key(
+                    base_score + 64u32.saturating_sub(len as u32),
+                    len,
+                    id,
+                ));
+            }
+        }
+    } else if tl >= 2 {
+        let raw = posting_candidates_raw(gram, term);
+        let mut verified: Vec<u32> = Vec::with_capacity(raw.len());
+        for id in raw {
+            let name = base.name_bytes(id);
+            if let Some(pos) = finder.find(name) {
+                keys.push(pack_key(score_at(name, pos, tl), name.len(), id));
+                lit_total += base.base_count(id) as i64;
+                verified.push(id);
+            }
+        }
+        lit_all = Some(verified);
+    }
+    // overlay names (not in the base gram index)
+    for id in overlay_literal_ids(index, term) {
+        let name = index.name_bytes(id);
+        let pos = finder.find(name).unwrap_or(0);
+        keys.push(pack_key(score_at(name, pos, tl), name.len(), id));
+    }
+
+    // ---- pinyin initials (pure ASCII lowercase terms only) ---------------
+    let mut py_total: i64 = 0;
+    let mut py_all: Option<Vec<u32>> = None;
+    let mut py_slot: Option<usize> = None;
+    if alpha {
+        let pg = &base.py_gram;
+        py_slot = if tl <= 4 { pg.slot_for_term(term) } else { None };
+        let mut py_ids: Vec<u32> = Vec::new();
+        if let Some(slot) = py_slot {
+            py_total = pg.slot_total(slot) as i64;
+            let mut ids = Vec::new();
+            for tier in 0..3 {
+                ids.clear();
+                pg.slot_tier_ids(slot, tier, &mut ids);
+                for &id in &ids {
+                    // literal wins when a name matches both ways
+                    let name = base.name_bytes(id);
+                    if finder.find(name).is_some() {
+                        let pos = finder.find(name).unwrap_or(0);
+                        keys.push(pack_key(score_at(name, pos, tl), name.len(), id));
+                    } else {
+                        let score = if tier == 0 { 600 } else { 300 };
+                        keys.push(pack_key(score, 0, id));
+                    }
+                }
+            }
+        } else if tl >= 2 {
+            let raw = posting_candidates_raw(pg, term);
+            let mut verified: Vec<u32> = Vec::with_capacity(raw.len());
+            for id in raw {
+                let py = base.py_bytes(id);
+                let pos = match finder.find(py) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                verified.push(id);
+                py_total += base.base_count(id) as i64;
+                let name = base.name_bytes(id);
+                if let Some(npos) = finder.find(name) {
+                    keys.push(pack_key(score_at(name, npos, tl), name.len(), id));
+                } else {
+                    let score = if pos == 0 { 600 } else { 300 };
+                    keys.push(pack_key(score, 0, id));
+                }
+            }
+            py_all = Some(verified);
+        }
+        py_ids.clear();
+        overlay_py_ids(index, term, &mut py_ids);
+        for id in py_ids {
+            let name = index.name_bytes(id);
+            if finder.find(name).is_some() {
+                let pos = finder.find(name).unwrap_or(0);
+                keys.push(pack_key(score_at(name, pos, tl), name.len(), id));
+            } else {
+                let py = index.py_bytes(id);
+                let pos = finder.find(py).unwrap_or(0);
+                let score = if pos == 0 { 600 } else { 300 };
+                keys.push(pack_key(score, 0, id));
+            }
+        }
+    }
+
+    // ---- exact total ------------------------------------------------------
+    // literal ∪ pinyin over base entries, with pinyin/literal overlap removed
+    // (both accel slots carry the precomputed overlap; otherwise the complete
+    // posting candidate list lets us subtract it exactly).
+    let mut overlap: i64 = 0;
+    if lit_slot.is_some() && py_slot.is_some() {
+        overlap = base.py_gram.slot_overlap(py_slot.unwrap()) as i64;
+    } else if let Some(lit_all) = &lit_all {
+        if alpha && py_total > 0 {
+            for &id in lit_all {
+                let py = base.py_bytes(id);
+                if !py.is_empty() && finder.find(py).is_some() {
+                    overlap += base.base_count(id) as i64;
+                }
+            }
+        }
+    } else if let Some(py_all) = &py_all {
+        for &id in py_all {
+            if finder.find(base.name_bytes(id)).is_some() {
+                overlap += base.base_count(id) as i64;
+            }
+        }
+    }
+    let adj = delta_adjust(index, term, alpha);
+    res.total = (lit_total + py_total - overlap + adj).max(0) as u64;
+
+    // ---- dedupe by name id (keep the strongest key) and emit hits ---------
+    keys.sort_unstable_by_key(|&k| key_id(k));
+    let mut uniq: Vec<u64> = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(last) = uniq.last_mut() {
+            if key_id(*last) == key_id(k) {
+                if k > *last {
+                    *last = k;
+                }
+                continue;
+            }
+        }
+        uniq.push(k);
+    }
+    res.names_matched = uniq.len() as u64;
+    uniq.sort_unstable();
+    for &k in uniq.iter().rev() {
+        if res.hits.len() >= limit {
+            break;
+        }
+        let id = key_id(k);
+        let score = key_score(k);
+        for &eid in index.entries_for_name(id).iter() {
+            if res.hits.len() >= limit {
+                break;
+            }
+            if let Some(e) = index.entry(eid) {
+                res.hits.push(Hit {
+                    path: index.path_of(eid),
+                    name: index.name_str(id).to_string(),
+                    kind: e.kind,
+                    size: e.size,
+                    mtime: e.mtime,
+                    score,
+                });
+            }
+        }
+    }
+    res.took_ns = t0.elapsed().as_nanos();
+    res
+}
+
+/// Unified entry point: fast single-term engine, legacy engine for the rest.
+pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
+    if let Some(res) = search_fast_single(index, q, limit) {
+        return res;
+    }
+    legacy_search(index, q, limit)
 }

@@ -1,5 +1,6 @@
 mod crawl;
 mod index;
+mod ngram;
 mod overlay;
 mod query;
 mod server;
@@ -152,6 +153,8 @@ fn main() {
         "search" => cmd_search(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "diffquery" => cmd_diffquery(&args[1..]),
+        "qstat" => cmd_qstat(&args[1..]),
         "attrs" => cmd_attrs(&args[1..]),
         "roots" => {
             for r in default_roots() {
@@ -169,6 +172,7 @@ fn main() {
                  \x20 bench [root]                               crawl throughput only\n\
                  \x20 verify <dir>                               crawler vs std::fs on a tree\n\
                  \x20 attrs <dir>                                dump raw getattrlistbulk results\n\
+                 \x20 diffquery [--n N]                        differential test: new vs legacy query engine\n\
                  \x20 roots                                      print the search scope"
             );
         }
@@ -459,6 +463,270 @@ fn cmd_search(args: &[String]) {
             _ => "?",
         };
         println!("  {:>2}. [{}] {:<9} {}", n + 1, kind, h.size, h.path);
+    }
+}
+
+fn cmd_diffquery(args: &[String]) {
+    let mut n: usize = 250;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--n" {
+            i += 1;
+            n = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(250);
+        }
+        i += 1;
+    }
+    let path = server::index_path();
+    let mapped = match index::MappedIndex::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("open {} failed: {} (run `me index` first)", path.display(), e);
+            std::process::exit(2);
+        }
+    };
+    let base = mapped.view();
+
+    // ---- query corpus ----------------------------------------------------
+    let fixed = [
+        "a", "r", "re", "rea", "read", "readme", "config", "package.json", "jt", "sjbg", "zzzz",
+        "截图", "审计", "照片 2024", "!test readme", "^re", "readme$", "ext:pdf", "ext:rs,md",
+        "in:~/Downloads", "in:~/Downloads ext:pdf", "in:~/Downloads readme", "type:dir readme",
+        "type:file readme", "e", "t", "7", "-", ".", "_", "README", "ReadMe", "Cargo", "src",
+        "rs", "md", "a b", "报告", "设计", "\"foo bar\"", "  ", "nonexistentzzz",
+        "^a", "^re", "^README", "^截", "^z", "^config", "^package", "readme$", "rs$", "报告$",
+    ];
+    let mut queries: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    let mut next = || -> usize {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    let n_names = base.n_names();
+    while queries.len() < fixed.len() + n * 2 {
+        let id = (next() % n_names) as u32;
+        let s = base.name_str(id);
+        let chars: Vec<char> = s.chars().collect();
+        if chars.is_empty() {
+            continue;
+        }
+        let a = next() % chars.len();
+        let l = (chars.len() - a).min(1 + next() % 6);
+        let sub: String = chars[a..a + l].iter().collect();
+        queries.push(sub.clone());
+        let r = next() % 8;
+        match r {
+            0 => queries.push(sub.to_uppercase()),
+            1 if a == 0 => queries.push(format!("^{}", chars[..l.min(3)].iter().collect::<String>())),
+            2 => queries.push(format!("!{}", sub)),
+            3 => queries.push(format!("type:dir {}", sub)),
+            4 => queries.push(format!("ext:{}", sub)),
+            5 => queries.push(format!("{} {}", sub, chars[0])),
+            _ => {}
+        }
+    }
+
+    let mut ov = overlay::Overlay::new(base.entries.len() as u32, base.n_names() as u32);
+    let mut checks = 0usize;
+    let mut failures = 0usize;
+    let mut run_all = |queries: &[String],
+                       live: &index::LiveIndex<'_>,
+                       checks: &mut usize,
+                       failures: &mut usize| {
+        let home = home();
+        for qs in queries {
+            let q = query::Query::parse(qs, home.as_deref());
+            for limit in [20usize, 200] {
+                let a = query::legacy_search(live, &q, limit);
+                let b = query::search(live, &q, limit);
+                *checks += 1;
+                let mut bad: Option<String> = None;
+                if a.total != b.total {
+                    bad = Some(format!("total legacy={} new={}", a.total, b.total));
+                } else if a.hits.len() != b.hits.len() {
+                    bad = Some(format!("hit count legacy={} new={}", a.hits.len(), b.hits.len()));
+                } else {
+                    for (x, y) in a.hits.iter().zip(b.hits.iter()) {
+                        if x.path != y.path
+                            || x.name != y.name
+                            || x.kind != y.kind
+                            || x.size != y.size
+                            || x.mtime != y.mtime
+                            || x.score != y.score
+                        {
+                            bad = Some(format!(
+                                "hit legacy=({},{},{},{}) new=({},{},{},{})",
+                                x.path, x.score, x.size, x.mtime, y.path, y.score, y.size, y.mtime
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if let Some(msg) = bad {
+                    *failures += 1;
+                    if *failures <= 15 {
+                        println!("MISMATCH q={:?} limit={} : {}", qs, limit, msg);
+                    }
+                }
+            }
+        }
+    };
+
+    // ---- phase 1: pristine base ------------------------------------------
+    {
+        let live = index::LiveIndex { base, ov: &ov };
+        run_all(&queries, &live, &mut checks, &mut failures);
+    }
+    println!("phase1: {} checks, {} mismatches", checks, failures);
+
+    // ---- phase 2: mutate overlay (deletes / revive / adds) ---------------
+    let mut mutated_queries: Vec<String> = Vec::new();
+    let mut to_delete: Vec<(String, String)> = Vec::new(); // (name, path)
+    for term in ["readme", "config", "jt", "截图"] {
+        mutated_queries.push(term.to_string());
+        let q = query::Query::parse(term, home().as_deref());
+        {
+            let live = index::LiveIndex { base, ov: &ov };
+            let r = query::legacy_search(&live, &q, 8);
+            for h in &r.hits {
+                if to_delete.iter().filter(|(n, _)| n == &h.name).count() < 3 {
+                    to_delete.push((h.name.clone(), h.path.clone()));
+                }
+            }
+        }
+    }
+    for (name, path) in &to_delete {
+        if let Some(nid) = base.lookup_name(name.as_bytes()) {
+            for &eid in base.entries_for_name(nid) {
+                if base.path_of(eid) == *path && !ov.is_deleted(eid) {
+                    ov.delete(&base, eid);
+                    break;
+                }
+            }
+        }
+    }
+    // revive the first deleted entry again (simulating an undo)
+    let revive_eid: Option<u32> = ov.iter_deleted_base().next();
+    if let Some(eid) = revive_eid {
+        ov.revive(&base, eid);
+    }
+    // add overlay entries (new names + extra entry for an existing name)
+    {
+        let parent = 0u32; // arbitrary existing entry id (root child); only used for path walks
+        let mut add = |ov: &mut overlay::Overlay, name: &str| -> u32 {
+            let nid = ov.resolve_name(&base, name.as_bytes());
+            ov.add_entry(parent, 0, nid, index::KIND_FILE, 123, 1_700_000_000)
+        };
+        let ids = [
+            add(&mut ov, "审计报告-diff-test.md"),
+            add(&mut ov, "审计报告-新报告.pdf"),
+            add(&mut ov, "diffonly-alpha-file.txt"),
+            add(&mut ov, "DiffOnly-Case.TXT"),
+            add(&mut ov, "readme"),
+            add(&mut ov, "截图-diff.png"),
+            add(&mut ov, "jt"),
+            add(&mut ov, "package.json"),
+        ];
+        // delete one of the overlay additions and revive another
+        ov.delete(&base, ids[1]);
+        ov.revive(&base, ids[0]);
+        mutated_queries.extend(
+            [
+                "审计报告", "审计", "sj", "sjbg", "diffonly", "DiffOnly", "readme", "截图",
+                "jt", "package.json", "ext:pdf", "file", "txt", "md", "新报告", "a", "e", "s",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    }
+    {
+        let live = index::LiveIndex { base, ov: &ov };
+        run_all(&mutated_queries, &live, &mut checks, &mut failures);
+    }
+    println!(
+        "phase2 (mutated overlay): {} total checks, {} mismatches, overlay entries={} delta names={}",
+        checks,
+        failures,
+        ov.entries.len(),
+        ov.delta.len()
+    );
+    if failures > 0 {
+        std::process::exit(1);
+    }
+    println!("OK: new engine matches legacy on every query");
+}
+
+fn cmd_qstat(args: &[String]) {
+    let path = server::index_path();
+    let mapped = match index::MappedIndex::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("open failed: {}", e);
+            std::process::exit(2);
+        }
+    };
+    let base = mapped.view();
+    let ov = overlay::Overlay::new(base.entries.len() as u32, base.n_names() as u32);
+    let live = index::LiveIndex { base, ov: &ov };
+    for term in args {
+        let t: Vec<u8> = term.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        println!("term {:?} len {} alpha={}", term, t.len(), t.iter().all(|b| b.is_ascii_lowercase()));
+        let g = &base.gram;
+        let slot = if t.len() <= 4 { g.slot_for_term(&t) } else { None };
+        println!("  lit_slot={:?} byte_slot={} bi_slot={}", slot, g.byte_slot[t[0] as usize], if t.len() >= 2 { g.bi_slot[((t[0] as usize) << 8) | t[1] as usize] } else { 0 });
+        if t.len() >= 3 {
+            for w in t.windows(3) {
+                let k = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32;
+                match g.tri_keys.binary_search(&k) {
+                    Ok(i) => println!("  tri {:?}: {} postings", String::from_utf8_lossy(w), g.tri_off[i + 1] - g.tri_off[i]),
+                    Err(_) => println!("  tri {:?}: missing", String::from_utf8_lossy(w)),
+                }
+            }
+        }
+        if t.len() >= 4 {
+            for w in t.windows(4) {
+                let k = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+                match g.quad_keys.binary_search(&k) {
+                    Ok(i) => println!("  quad {:?}: {} postings", String::from_utf8_lossy(w), g.quad_off[i + 1] - g.quad_off[i]),
+                    Err(_) => println!("  quad {:?}: no postings", String::from_utf8_lossy(w)),
+                }
+            }
+        }
+        if let Some(p) = term.strip_prefix('^') {
+            let pb: Vec<u8> = p.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let (lo, hi) = base.lc_range(&pb);
+            println!(
+                "  lc_range=({},{}) lc_count[{lo}]={} lc_count[{hi}]={} lc_sorted_len={} lc_count_len={}",
+                lo, hi, base.lc_count[lo], base.lc_count[hi], base.lc_sorted.len(), base.lc_count.len()
+            );
+            for i in lo..(hi.min(lo + 5)) {
+                println!("    [{i}] {:?}", String::from_utf8_lossy(base.name_bytes(base.lc_sorted[i])));
+            }
+        }
+        let q = query::Query::parse(term, home().as_deref());
+        let t0 = Instant::now();
+        let r = query::search(&live, &q, 20);
+        let el = t0.elapsed();
+        println!("  -> hits={} total={} names={} took={:.3}ms", r.hits.len(), r.total, r.names_matched, el.as_secs_f64() * 1e3);
+        // steady-state: median of 200 runs, new engine vs legacy engine
+        let mut tn: Vec<u128> = Vec::with_capacity(200);
+        let mut tl2: Vec<u128> = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let a = Instant::now();
+            let _ = query::search(&live, &q, 20);
+            tn.push(a.elapsed().as_nanos());
+            let b = Instant::now();
+            let _ = query::legacy_search(&live, &q, 20);
+            tl2.push(b.elapsed().as_nanos());
+        }
+        tn.sort_unstable();
+        tl2.sort_unstable();
+        println!(
+            "     steady: new={:.1}us legacy={:.1}us",
+            tn[100] as f64 / 1e3,
+            tl2[100] as f64 / 1e3
+        );
     }
 }
 

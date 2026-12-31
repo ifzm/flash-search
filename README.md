@@ -2,114 +2,132 @@
 
 macOS 上的 Everything：自建全盘文件名索引（`getattrlistbulk` 并行爬取 + mmap 持久化 + FSEvents 增量），本地回环 HTTP 给 uTools 插件用，菜单栏图标常驻。不依赖 Spotlight / `mdfind`。
 
-设计与可行性分析见 `../docs/mac-everything-analysis.md`（§13–§15 为实测与实现记录）。
+设计与实测记录见 `../docs/mac-everything-analysis.md`（§13–§16）。
+
+## 性能摘要（2.89M 条目 / 928k 唯一名 / M1 Max / 无 FDA）
+
+| 查询（进程内 `took_ms` 中位数） | 旧引擎（线性扫描） | 现引擎（n-gram 加速槽/倒排） | 倍数 |
+|---|---:|---:|---:|
+| `a` / `r`（1 字节） | 45ms / 18ms | **0.045ms / 0.046ms** | ~1000× / ~400× |
+| `re`（2 字节） | 5.5ms | **0.038ms** | ~145× |
+| `read` / `readme` | 2.4ms / 2.0ms | **0.032ms / 0.118ms** | 75× / 17× |
+| `截图` / `设计报告` / `审计报告` | 1.6ms / 1.4ms / — | **0.029ms / 0.014ms / 0.018ms** | 55–100× |
+| `sjbg`（拼音首字母） | 1.8ms | **0.011ms** | ~160× |
+| `^re`（前缀） | 5.3ms | **0.162ms** | ~33× |
+| `ext:pdf` | 15ms | **0.071ms** | ~210× |
+| `照片 2024`（多词） | 1.4ms | **0.005ms** | ~280× |
+| `!test readme` | 2.1ms | **0.128ms** | ~16× |
+| `config`（6530 个真实匹配名） | 2.3ms | **0.45ms** | ~5× |
+| `type:dir readme` | 2.8ms | **0.70ms** | ~4× |
+| **全部 25 类查询 × 5 轮** | p50 2.41ms / p95 5.96ms | **p50 0.071ms / p95 0.46ms** | **34× / 13×** |
+
+端到端（keep-alive HTTP 回环，含请求解析、JSON、线程唤醒）：`sjbg` 40µs、`截图` 53µs、`re` 61µs、`readme` 125µs、`ext:pdf` 87µs、`config` 345µs。
+
+其它：冷启动 24ms 到首个答案（endpoint 14ms）；启动后 RSS 11MB（mmap 惰性），一两百次查询后 90MB；FSEvents 增量可见 0.12s；后台重建 21.7s 期间查询 p50 0.12ms 不中断；索引 330MB（v7 分区表）；二进制 1.2MB。
+
+**为什么不是全部 100×**：`config` 这类查询有 6530 个真实匹配名、`type:dir` 走遗留过滤器路径，成本与真实匹配数成正比（要逐名验证/打分）；`in:~/Downloads`（0.2ms）要枚举子树排序。绝大多数单关键词查询已在 10–120µs 量级，剩余时间主要在 HTTP/uTools 侧。
+
+## 引擎结构（v7 分区表索引）
+
+```
+header 128B + section table（每节 8 字节对齐）
+ARENA/ARENA_OFF        小写名字扁平字节串（NUL 分隔）
+PY_ARENA/PY_OFF        拼音首字母列（小写，NUL 分隔）
+NAMES_BLOB/NAMES_OFF   原始大小写名字（显示）
+ENTRIES                [Entry; n] 24B 定长
+RANK/IDS               名字 CSR（entries_for_name）
+CHILD_RANK/CHILD_IDS   父目录 CSR（目录 diff / in: 子树枚举）
+SORTED_NAMES           原大小写排序（精确查找）
+LC_SORTED/LC_COUNT     小写排序 + 条目数前缀和（^前缀 区间 O(log n)）
+GRAM_*                 名字的 1..4 字节 n-gram 倒排 + 高频 gram 加速槽
+PY_GRAM_*              拼音首字母的同一套 n-gram 索引
+```
+
+单关键词查询（无过滤）的路径选择：
+
+1. **加速槽**（1–4 字节且是高频 gram，含全部出现的字节、top-2048 二元组、top-4096 三元组、top-2048 四元组）：每个槽预存三个层级的排序名 id（前缀/词首/子串，各 200 个）与总条数；命中即 O(limit) 出结果，不再扫任何名字。
+2. **倒排相交**（其余 ≥2 字节）：取词内 4-gram 倒排（若已为高频四元组存储），否则退化为三元组对；最小列表起步交叉求交，候选再验证一次子串。
+3. **前缀**（`^pre`）：`LC_SORTED` 上二分出区间，`LC_COUNT` 前缀和直接得总数。
+4. **拼音**：纯 ASCII 小写字母词同时查 `PY_GRAM`（结构与名字索引相同，按 id 降序排名）；两路候选按旧引擎的打包排序键合并去重，拼音槽另存「字面∩拼音」重叠计数保证 union 总数精确。
+5. **Overlay 增量**：新名字不在 base 索引里，走 overlay 自己的 arena/py arena 扫描补齐；`Overlay.delta`（按名字 id 的 live 计数增减）让总数始终等于「live 条目数」。
+6. 其余（多词、否定、`type:`/`ext:` 组合、后缀等）走遗留通用路径，但锚点词也改用倒排取候选；`ext:` 纯过滤走扩展名倒排。
+
+分层依据：`SORTED_NAMES`/`LC_SORTED` 给前缀与精确；n-gram 给子串/词首；加速槽把最热的短词（也是旧引擎最慢的一类）变成预计算答案。所有加速槽的排名排序键与旧引擎逐位一致（`score, 调整后长度, id`），`me diffquery` 对拍 1350 项（含 overlay 增删改）全部零差异。
 
 ## 状态
 
 | 能力 | 状态 |
 |---|---|
-| 并行爬取（`getattrlistbulk`，目录 fd 随任务传递 + `openat`） | ✅ 2.89M 条 / ~13s（M1 Max，无 FDA，冷索引） |
-| 持久化索引（mmap 单文件 **203MB**，格式 v3） | ✅ 流式写盘，保存 0.1s；冷启动到首查 26ms；构建峰值 RSS 520MB |
-| 查询引擎（小写 arena SIMD 扫描 + 打分 + top-k） | ✅ p50 2.4ms；≥3 字符 1.4–2.8ms |
-| **FSEvents 增量**（目录级事件 → 幂等 diff → overlay + journal） | ✅ 增/删/改名/子树删除 **12–160ms** 可见（latency 0.15s） |
-| **后台重建 + 原子切换**（`/rebuild`） | ✅ 重建 13s 期间查询照常（p50 2.9ms），结束后一次性换新索引、重置 overlay/journal |
-| **FSEvents 丢事件自动重建**（`MustScanSubDirs` 等） | ✅ 置 `rescan_needed` 并在后台重建（30s 限频）；重建期间事件缓存、换完重放 |
-| 重启恢复（journal 回放 + `last_event_id` 续传） | ✅ overlay 与拼音列一起恢复，不漏事件 |
-| **拼音首字母**（`sjbg` → 审计报告） | ✅ 索引列 + overlay 新名实时生成；纯字母单词查询生效，排序低于同级别字面命中 |
-| 本地 HTTP API（127.0.0.1 + Bearer token） | ✅ `/search` `/health` `/stats` `/pause` `/resume` `/rebuild` |
-| uTools 插件（`over` 任意输入匹配、防抖、键盘操作） | ✅ 需在 uTools 开发者工具导入 `plugin/` |
-| 菜单栏图标（Swift/AppKit，无 Dock 图标） | ✅ 状态、暂停/继续、后台重建、打开数据目录 |
-| 登录项常驻（两个 LaunchAgent：daemon + tray） | ✅ `scripts/install.sh` |
+| 并行爬取（`getattrlistbulk`、fd 传递 `openat`） | ✅ 2.89M 条 ~12.5s（syscall/IO 下限，见分析文档） |
+| 索引构建（含名字+拼音两套 n-gram） | ✅ 总计 ~21.6s；写盘 0.15s；峰值 RSS ~700MB（见限制） |
+| 查询引擎 v4（加速槽/倒排/前缀/拼音/精确总数） | ✅ 见上表；`me diffquery` 1350 项零差异 |
+| FSEvents 增量 + overlay/journal | ✅ 增删改名/子树 0.12–0.33s；重启回放 |
+| 后台重建 + 原子切换、丢事件自愈 | ✅ `/rebuild`；重建期间查询不中断 |
+| HTTP API（keep-alive、TCP_NODELAY、单次写） | ✅ `/search` `/health` `/stats` `/pause` `/resume` `/rebuild` |
+| 拼音首字母（含 overlay 新名） | ✅ `sjbg` → 审计报告 |
+| uTools 插件（over 匹配、防抖 12ms、键盘） | ✅ `plugin/` |
+| 菜单栏托盘（Swift，5s 轮询） | ✅ `tray/Tray.swift` |
+| LaunchAgent 安装 | ✅ `scripts/install.sh` |
 
 ## 快速开始
 
 ```sh
-sh scripts/install.sh
+sh scripts/install.sh     # 构建 daemon + 托盘，安装两个 LaunchAgent
+# 系统设置 → 隐私与安全性 → 完全磁盘访问 → 加入 ~/.local/bin/me
+# uTools 开发者工具导入 plugin/ 目录
 ```
-
-脚本会：`cargo build --release` → `swiftc` 编译托盘 → 安装 `~/.local/bin/{me,me-tray}` → 写两个 LaunchAgent 并启动。之后：
-
-1. **完全磁盘访问**：系统设置 → 隐私与安全性 → 完全磁盘访问 → 加入 `~/.local/bin/me`（只能手动；不加也能用，但 `~/Library/Containers`、`Mail` 等被跳过，`/health.unreadable_dirs` 会如实计数）。
-2. **uTools**：开发者工具导入 `plugin/` 目录 → 输入任意文字 → 选「全盘搜索」。
 
 ## CLI
 
 ```
-me serve [--port N] [--rebuild] [--root P]...   常驻服务（首次自动建索引；之后 mmap + journal 回放 + FSEvents）
-me index [--root P]...                          重建索引（同时清空 journal、记录当前 FSEvents 位置）
-me search [--limit N] <query>                   一次性搜索（开发用，每次全量重建）
-me bench [root]                                 只测爬取吞吐/内存
-me verify <dir>                                 爬取结果与 std::fs 对账（名字/类型/大小/mtime）
-me attrs <dir>                                  打印 getattrlistbulk 原始解析结果
-me roots                                        打印搜索范围
+me serve [--port N] [--rebuild] [--root P]...   常驻服务（首次自动建索引）
+me index [--root P]...                          重建索引并重置 journal/state
+me diffquery [--n N]                            新旧引擎对拍（需已有索引）
+me qstat <term>...                              打印词项倒排规模与稳态耗时（诊断）
+me search / bench / verify / attrs / roots      开发与回归工具
 ```
 
 ## 查询语法
 
-| 写法 | 含义 |
-|---|---|
-| `readme` | 名字子串，不区分大小写；空格分隔 = 同时满足 |
-| `"foo bar"` | 带空格的短语 |
-| `ext:pdf,md` | 扩展名 |
-| `in:~/Downloads` | 限定目录（大小写不敏感；走子树枚举，0.2ms；`in:~/Downloads ext:pdf` 同理） |
-| `type:file|dir|link` | 类型 |
-| `^pre` / `suf$` | 名前缀 / 后缀 |
-| `!draft` | 排除 |
-| `re:` 正则 | 未实现 |
-
-排序：精确 > 前缀 > 词首 > 字面子串 > 拼音首字母前缀 > 字面更次级命中。`total` 为全部匹配条目数（不含过滤/已删除）。
-
-拼音：只对**单个纯 ASCII 字母/数字关键词**生效（`sjbg`→审计报告、`jt`→截图）。中文多字查询（`截图`）走字面子串。带排除词/多词组合暂不走拼音。
+`readme`（子串，多词 AND）、`"foo bar"`、`ext:pdf,md`、`in:~/Downloads`（子树枚举）、`type:file|dir|link`、`^pre`、`suf$`、`!draft`（排除）。排序：精确 > 前缀 > 词首 > 字面子串 > 拼音前缀 > 拼音子串。`total` 为 live 条目数。
 
 ## HTTP API
 
-绑定 `127.0.0.1` 随机端口；`{port, token}` 写在 `~/Library/Application Support/mac-everything/endpoint.json`（0600）。所有请求带 `Authorization: Bearer <token>`。
+`127.0.0.1` 随机端口，`{port, token}` 在 `~/Library/Application Support/mac-everything/endpoint.json`（0600），请求带 `Authorization: Bearer <token>`。持久连接（keep-alive）可复用。
 
 ```
-GET /search?q=readme&limit=20   → {"took_ms":2.0,"total":21074,"names":396,"hits":[{"name","path","kind","size","mtime"}]}
-GET /health                     → {"ok":true,"entries","names","built_at","unreadable_dirs","overlay_entries","overlay_names",
-                                    "journal_bytes","paused","rescan_needed","rebuilding","last_event_id","roots"}
-GET /stats                      → {"rss_mb","uptime_s","queries","p50_ms","p95_ms"}
-GET /pause | /resume            → 暂停/恢复 FSEvents 增量处理
-GET /rebuild                    → 触发后台重建（立即返回；不影响查询）
+GET /search?q=readme&limit=20  → {"took_ms":0.118,"total":21074,"names":396,"hits":[{"name","path","kind","size","mtime"}]}
+GET /health                    → entries / overlay_entries / journal_bytes / rebuilding / rescan_needed / last_event_id / roots ...
+GET /stats                     → rss_mb / uptime_s / queries / p50_ms / p95_ms
+GET /pause | /resume | /rebuild
 ```
 
-## 数据文件（`~/Library/Application Support/mac-everything/`）
+## 数据文件
 
-| 文件 | 作用 |
-|---|---|
-| `index.bin` | 基础索引（mmap 只读，203MB / 2.89M 条；v3：含 child CSR、sorted_names、py_arena/py_off） |
-| `journal.bin` | 增量日志（追加写；重启回放） |
-| `state.txt` | `last_event_id journal_len`：FSEvents 续传位置 + journal 有效长度 |
-| `endpoint.json` | 端口 + token（0600） |
-| `rebuild.flag` | 存在则下次启动重建（兼容旧流程；托盘现走 `/rebuild`） |
-| `instance.lock` | 单实例 flock |
-
-启动规则：`rebuild.flag` 存在 / 索引不存在或打不开（旧格式损坏）/ journal > 32MB → 全量重建；否则 mmap + 回放 journal + 从 `last_event_id` 续接 FSEvents。
-旧格式索引会自动触发重建（不会崩），报错只出现在 stderr。
+`index.bin`（v7 分区表，330MB）· `journal.bin`（varint 增量）· `state.txt`（event id + journal 有效长度）· `endpoint.json` · `rebuild.flag` · `instance.lock`。旧版本/损坏索引启动时自动重建；journal 越界记录回放时截断，不 panic。
 
 ## 目录
 
 ```
 src/sys.rs      getattrlistbulk FFI 与记录解析
-src/crawl.rs    并行爬取：任务队列 + 本地 DFS 栈 + 目录 fd 传递 + 局部名字驻留
-src/index.rs    v3 索引格式、mmap、流式写盘、LiveIndex(base+overlay)、scan_arena
-src/overlay.rs  overlay（新增条目/墓碑/更新/拼音列）+ journal 编解码 + pinyin_initials
-src/watch.rs    FSEvents 回调（重建期间缓存事件）→ apply_batch → 目录重列 → 幂等 diff
-src/query.rs    查询解析、打分、单关键词/拼音扫描、in: 子树枚举、top-k
-src/server.rs   HTTP 服务、生命周期、journal 回放、后台重建与原子切换
-src/main.rs     CLI、默认根/排除规则、FDA 探测
-tray/Tray.swift 菜单栏控制器（AppKit，~190 行）
-plugin/         uTools 插件（plugin.json + index.html，零依赖）
-scripts/        LaunchAgent 安装/卸载
+src/crawl.rs    并行爬取（任务队列、目录 fd 传递、局部名字驻留）
+src/ngram.rs    n-gram 构建（FxHash、1..4 字节倒排、加速槽、拼音重叠计数）与只读视图
+src/index.rs    v7 分区表格式、mmap、构建、前后缀表、LiveIndex
+src/overlay.rs  overlay（添加/墓碑/更新/拼音/delta）+ journal 编解码与越界截断
+src/watch.rs    FSEvents 回调（重建期缓存事件）→ apply_batch → 幂等 diff
+src/query.rs    v4 快路径（加速槽/倒排/前缀/拼音）+ 遗留通用引擎（多词/过滤）
+src/server.rs   keep-alive HTTP、生命周期、journal 回放、后台重建与原子切换
+src/main.rs     CLI、默认根/排除、FDA 探测、diffquery/qstat
+tray/Tray.swift 菜单栏控制器（AppKit）
+plugin/         uTools 插件（plugin.json + index.html）
+scripts/        安装/卸载
 ```
 
-## 已知限制 / 下一步
+## 已知限制
 
-1. **1 字符查询**：`r` 18ms / `a` 45ms（60 万+ 候选逐个打分），2 字符 ~5.5ms，≥3 字符 1.4–2.8ms；`ext:` 单独用 15ms。已满足 uTools 28ms 防抖下手感。
-2. **重建期间查询可用但结果略旧**（13s）；期间新变更会被缓冲并在换完索引后重放（有过缓冲区满 20 万条则改为下次再触发重建）。
-3. **拼音范围**：仅单关键词纯字母查询；`in:`/`type:` 组合不走拼音；多音字取首个读音首字母。
-4. **内存**：常驻冷启 48–80MB；连续查询后 200–270MB（mmap 热页可回收）；构建峰值 520MB（爬取阶段数据 + 索引数组并存）。
-5. **`in:/`** 全盘枚举 170ms（要遍历全部条目）；正常 `in:子目录` 0.2ms。
-6. 托盘是独立 Swift 小进程（~86KB 二进制），通过 HTTP 控制 daemon，无 Dock 图标。
-7. FSEvents 批量处理超过 150ms 会往 stderr 打一行（便于诊断积压）。
+1. **构建耗时/内存**：索引构建 21.6s（爬取 12.5s + n-gram 构建 8.5s，单线程）、峰值 RSS ~700MB（爬取 worker 表 + 构建数组 + accel/倒排缓冲并存）、文件 330MB。可优化方向：n-gram 构建多线程、逐节流式生成。
+2. **长词高扇出查询**：`config`（6530 匹配名）0.45ms、`type:dir readme` 0.7ms——与真实匹配数成正比，未预计算。
+3. **`in:~/Downloads`** 0.2ms（子树枚举 + 排序），`in:/` 仍会枚举全盘。
+4. `me index` 与运行中 daemon 并发执行会打乱 journal/state（daemon 需重启；`/rebuild` 无此问题）。已在回放端做越界截断防崩溃。
+5. 拼音仅对单关键词纯 ASCII 小写字母生效；`^`/`$`/过滤/多词不走拼音。
+6. 托盘 5s 轮询 `/health`；`/pause` 期间丢失的变更需等该目录下次事件或重建补齐。

@@ -425,7 +425,7 @@ fn apply_dir_change(
                 if let Some(&eid) = by_name.get(&nid) {
                     seen.insert(eid);
                     if ov.is_deleted(eid) {
-                        ov.revive(eid);
+                        ov.revive(base, eid);
                         journal.append(&overlay::enc_revive(eid));
                     }
                     if ov.differs(base, eid, c.mtime, c.size) {
@@ -475,7 +475,7 @@ fn delete_subtree(base: &IndexView, ov: &mut Overlay, eid: u32, journal: &mut Jo
                 }
             }
         }
-        if ov.delete(cur) {
+        if ov.delete(base, cur) {
             journal.append(&overlay::enc_delete(cur));
         }
     }

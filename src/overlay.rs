@@ -52,6 +52,9 @@ pub struct Overlay {
     pub updated: HashMap<u32, (u32, u64)>,
     /// parent id -> overlay entry ids created under it (any parent kind).
     pub children_added: HashMap<u32, Vec<u32>>,
+    /// Live-entry count change per name id relative to the base index
+    /// (overlay additions minus tombstones). Query totals use it to stay exact.
+    pub delta: HashMap<u32, i64>,
 }
 
 impl Overlay {
@@ -71,12 +74,25 @@ impl Overlay {
             deleted_added: Vec::new(),
             updated: HashMap::new(),
             children_added: HashMap::new(),
+            delta: HashMap::new(),
         }
     }
 
     pub fn lookup_local(&self, bytes: &[u8]) -> Option<u32> {
         let s = std::str::from_utf8(bytes).ok()?;
         self.name_map.get(s).copied()
+    }
+
+    /// Pinyin initials of an overlay name.
+    #[inline]
+    pub fn py_bytes(&self, local: u32) -> &[u8] {
+        let a = self.py_off[local as usize] as usize;
+        let b = if (local as usize + 1) < self.py_off.len() {
+            self.py_off[local as usize + 1] as usize
+        } else {
+            self.py_arena.len()
+        };
+        &self.py_arena[a..b - 1]
     }
 
     #[inline]
@@ -133,15 +149,20 @@ impl Overlay {
             self.deleted_base[i >> 6] & (1u64 << (i & 63)) != 0
         } else {
             let i = (eid - self.base_n_entries) as usize;
+            if i >= self.entries.len() {
+                return true; // unknown overlay id: treat as absent
+            }
             let w = i >> 6;
             w < self.deleted_added.len() && self.deleted_added[w] & (1u64 << (i & 63)) != 0
         }
     }
 
-    pub fn delete(&mut self, eid: u32) -> bool {
+    pub fn delete(&mut self, base: &IndexView, eid: u32) -> bool {
         if self.is_deleted(eid) {
             return false;
         }
+        let nid = raw_entry(base, self, eid).name;
+        *self.delta.entry(nid).or_insert(0) -= 1;
         if self.is_base(eid) {
             let i = eid as usize;
             self.deleted_base[i >> 6] |= 1u64 << (i & 63);
@@ -155,7 +176,12 @@ impl Overlay {
         true
     }
 
-    pub fn revive(&mut self, eid: u32) {
+    pub fn revive(&mut self, base: &IndexView, eid: u32) {
+        if !self.is_deleted(eid) {
+            return;
+        }
+        let nid = raw_entry(base, self, eid).name;
+        *self.delta.entry(nid).or_insert(0) += 1;
         if self.is_base(eid) {
             let i = eid as usize;
             self.deleted_base[i >> 6] &= !(1u64 << (i & 63));
@@ -188,6 +214,7 @@ impl Overlay {
         });
         self.extra_entries.entry(name_id).or_default().push(eid);
         self.children_added.entry(parent).or_default().push(eid);
+        *self.delta.entry(name_id).or_insert(0) += 1;
         eid
     }
 
@@ -252,7 +279,8 @@ pub fn raw_entry(base: &IndexView, ov: &Overlay, eid: u32) -> Entry {
         }
         e
     } else {
-        ov.entries[(eid - ov.base_n_entries) as usize]
+        let i = (eid - ov.base_n_entries) as usize;
+        ov.entries.get(i).copied().unwrap_or_default()
     }
 }
 
@@ -336,6 +364,9 @@ fn rd_u64(b: &[u8], o: usize) -> u64 {
 pub fn replay(bytes: &[u8], base: &IndexView, ov: &mut Overlay) -> usize {
     let mut p = 0usize;
     let n = bytes.len();
+    let mut added: u32 = 0;
+    let base_n = ov.base_n_entries;
+    let limit_eid = move |added: u32| base_n + added;
     while p < n {
         let tag = bytes[p];
         let need = match tag {
@@ -364,20 +395,30 @@ pub fn replay(bytes: &[u8], base: &IndexView, ov: &mut Overlay) -> usize {
                 let name = &bytes[p + 22..p + 22 + len];
                 let nid = ov.resolve_name(base, name);
                 ov.add_entry(parent, root, nid, kind, size, mtime);
+                added += 1;
             }
             J_UPDATE => {
                 let eid = rd_u32(bytes, p + 1);
                 let mtime = rd_u32(bytes, p + 5);
                 let size = rd_u64(bytes, p + 9);
+                if eid >= limit_eid(added) {
+                    break; // journal no longer matches this base index
+                }
                 ov.update(eid, mtime, size);
             }
             J_DELETE => {
                 let eid = rd_u32(bytes, p + 1);
-                ov.delete(eid);
+                if eid >= limit_eid(added) {
+                    break;
+                }
+                ov.delete(base, eid);
             }
             J_REVIVE => {
                 let eid = rd_u32(bytes, p + 1);
-                ov.revive(eid);
+                if eid >= limit_eid(added) {
+                    break;
+                }
+                ov.revive(base, eid);
             }
             _ => break,
         }

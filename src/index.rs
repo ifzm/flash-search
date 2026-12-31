@@ -1,26 +1,29 @@
-//! Index storage.
-//!
-//! The index is a single flat file made of parallel arrays:
+//! Index storage (format `MEIDX5`): a single flat file organized as a table of
+//! byte sections, memory-mapped read-only.
 //!
 //! ```text
-//! arena         all unique names, ASCII-lowercased, NUL-terminated  (SIMD scan)
-//! arena_off     [u32; n_names + 1]   start offset of each name in `arena`
-//! entries       [Entry; n_entries]   fixed 24-byte records
-//! rank          [u32; n_names + 1]   CSR offsets: entries of name n at
-//! ids           [u32; n_entries]     ids[rank[n]..rank[n + 1]]
-//! child_rank    [u32; n_entries + 2] CSR offsets by parent id; the group for
-//! child_ids     [u32; n_entries]     root children (parent == NO_PARENT) sits
-//!                                    at slot n_entries
-//! sorted_names  [u32; n_names]       name ids sorted by bytes (binary search)
-//! names_blob    all unique names, original case, NUL-terminated  (display)
-//! names_off     [u32; n_names + 1]
-//! roots         NUL-separated absolute paths, one per indexed root
+//! header          128 bytes: magic, version, meta, counts
+//! section table   [n_sections] * 24 bytes: (id u32, flags u32, offset u64, len u64)
+//! sections        each 8-byte aligned:
+//!   ARENA / ARENA_OFF         all unique names, ASCII-lowercased, NUL-terminated
+//!   PY_ARENA / PY_OFF         pinyin initials (lowercase), NUL-terminated
+//!   NAMES_BLOB / NAMES_OFF    original-case names, NUL-terminated
+//!   ENTRIES                   [Entry; n_entries], 24 bytes each
+//!   RANK / IDS                CSR: entries grouped by name id
+//!   CHILD_RANK / CHILD_IDS    CSR: entries grouped by parent id (root children
+//!                             live in the extra slot n_entries)
+//!   SORTED_NAMES              name ids sorted by original bytes (exact lookup)
+//!   ROOTS                     NUL-separated indexed root paths
+//!   GRAM_* / PY_GRAM_*        byte n-gram postings + frequent-gram answer slots
+//!                             (see `ngram.rs`), one set for names and one for
+//!                             pinyin initials
 //! ```
 //!
-//! In memory the same layout is expressed as [`IndexView`] (slices); on disk it
-//! is written verbatim and mapped read-only, so a restart costs one `mmap`
-//! instead of a crawl. [`LiveIndex`] layers an in-memory [`Overlay`] on top so
-//! the watcher can apply changes without touching the mapped pages.
+//! Adding a section is a matter of appending a writer in `save` and a reader
+//! in `MappedIndex::view`; nothing else depends on file offsets.
+//!
+//! [`LiveIndex`] layers an in-memory [`Overlay`] on top so the watcher can
+//! apply changes without touching the mapped pages.
 
 use std::ffi::c_void;
 use std::io;
@@ -28,6 +31,8 @@ use std::os::fd::AsRawFd;
 
 pub use crate::crawl::NO_PARENT;
 use crate::crawl::{CrawlOpts, CrawlResult};
+pub use crate::ngram::is_word_byte;
+use crate::ngram::{GramData, GramView, SLOT_SIZE};
 use crate::overlay::Overlay;
 
 pub const KIND_DIR: u8 = 0;
@@ -65,6 +70,78 @@ impl IndexMeta {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Section ids
+// ---------------------------------------------------------------------------
+
+const S_ARENA: u32 = 1;
+const S_ARENA_OFF: u32 = 2;
+const S_ENTRIES: u32 = 3;
+const S_RANK: u32 = 4;
+const S_IDS: u32 = 5;
+const S_CHILD_RANK: u32 = 6;
+const S_CHILD_IDS: u32 = 7;
+const S_SORTED_NAMES: u32 = 8;
+const S_PY_ARENA: u32 = 9;
+const S_PY_OFF: u32 = 10;
+const S_NAMES_BLOB: u32 = 11;
+const S_NAMES_OFF: u32 = 12;
+const S_ROOTS: u32 = 13;
+const S_LC_SORTED: u32 = 14;
+const S_LC_COUNT: u32 = 15;
+
+// Gram section ids: group base + offset inside the group.
+const G_GRAM_OFF: u32 = 0;
+const G_GRAM_DATA: u32 = 1;
+const G_TRI_KEYS: u32 = 2;
+const G_TRI_OFF: u32 = 3;
+const G_ACCEL: u32 = 4;
+const G_BYTE_SLOT: u32 = 5;
+const G_BI_SLOT: u32 = 6;
+const G_TRI_SLOT_KEYS: u32 = 7;
+const G_TRI_SLOT: u32 = 8;
+const G_QUAD_SLOT_KEYS: u32 = 9;
+const G_QUAD_SLOT: u32 = 10;
+const G_EXT_KEYS: u32 = 11;
+const G_EXT_KEY_OFF: u32 = 12;
+const G_EXT_OFF: u32 = 13;
+const G_EXT_DATA: u32 = 14;
+const G_QUAD_KEYS: u32 = 15;
+const G_QUAD_OFF: u32 = 16;
+const G_COUNT: u32 = 17;
+const GRAM_BASE: u32 = 20; // name n-grams: 20..35
+const PY_GRAM_BASE: u32 = 40; // pinyin n-grams: 40..55
+
+const MAGIC: &[u8; 8] = b"MEIDX7\0\0";
+const VERSION: u32 = 7;
+const TABLE_HEADER: usize = 128;
+const SECTION_REC: usize = 24;
+
+fn put_u32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put_u64(b: &mut [u8], off: usize, v: u64) {
+    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn get_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+fn get_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+fn align8(x: usize) -> usize {
+    (x + 7) & !7
+}
+
 /// Borrowed view over an index, either freshly built or mapped from disk.
 #[derive(Clone, Copy)]
 pub struct IndexView<'a> {
@@ -76,13 +153,20 @@ pub struct IndexView<'a> {
     pub child_rank: &'a [u32],
     pub child_ids: &'a [u32],
     pub sorted_names: &'a [u32],
-    /// Pinyin initials (ASCII lowercase), NUL-terminated, one entry per name.
+    /// Name ids sorted by lowercased bytes (prefix ranges).
+    pub lc_sorted: &'a [u32],
+    /// Prefix sums of base entry counts along `lc_sorted`.
+    pub lc_count: &'a [u64],
     pub py_arena: &'a [u8],
     pub py_off: &'a [u32],
     pub names_blob: &'a [u8],
     pub names_off: &'a [u32],
     pub roots: &'a [String],
     pub meta: &'a IndexMeta,
+    /// Byte n-gram index over the lowercased names.
+    pub gram: GramView<'a>,
+    /// Byte n-gram index over the pinyin initials.
+    pub py_gram: GramView<'a>,
 }
 
 impl<'a> IndexView<'a> {
@@ -91,7 +175,7 @@ impl<'a> IndexView<'a> {
         self.arena_off.len() - 1
     }
 
-    /// Lowercased name bytes (what the query engine scans).
+    /// Lowercased name bytes (the canonical form for matching).
     #[inline]
     pub fn name_bytes(&self, id: u32) -> &'a [u8] {
         let a = self.arena_off[id as usize] as usize;
@@ -129,8 +213,8 @@ impl<'a> IndexView<'a> {
         &self.ids[a..b]
     }
 
-    /// Live base entries whose parent is `pid`. For `pid == NO_PARENT` the
-    /// result mixes roots, so the caller must filter on `root`.
+    /// Base entries whose parent is `pid`. For `pid == NO_PARENT` the result
+    /// mixes roots, so the caller must filter on `root`.
     #[inline]
     pub fn base_children(&self, pid: u32) -> &'a [u32] {
         let n = self.entries.len();
@@ -141,6 +225,44 @@ impl<'a> IndexView<'a> {
         let a = self.child_rank[g] as usize;
         let b = self.child_rank[g + 1] as usize;
         &self.child_ids[a..b]
+    }
+
+    /// Range `[lo, hi)` in `lc_sorted` of names starting with `prefix`
+    /// (lowercased bytes).
+    pub fn lc_range(&self, prefix: &[u8]) -> (usize, usize) {
+        let n = self.lc_sorted.len();
+        let name_at = |i: usize| -> &[u8] { self.name_bytes(self.lc_sorted[i]) };
+        #[inline]
+        // Ordered by (name < prefix) < (name starts with prefix) <
+        // (name > prefix block), which is monotonic over the sorted table.
+        fn cmp_start(name: &[u8], prefix: &[u8]) -> std::cmp::Ordering {
+            if name.len() >= prefix.len() && &name[..prefix.len()] == prefix {
+                std::cmp::Ordering::Equal
+            } else {
+                name.cmp(prefix)
+            }
+        }
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if cmp_start(name_at(mid), prefix) == std::cmp::Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
+        hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if cmp_start(name_at(mid), prefix) == std::cmp::Ordering::Greater {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        (start, lo)
     }
 
     /// Exact (case-sensitive) name lookup via the sorted name table.
@@ -184,7 +306,7 @@ impl<'a> IndexView<'a> {
     }
 
     /// Names in `arena` containing `needle`, found with a SIMD substring
-    /// search over the flat buffer.
+    /// search over the flat buffer. Used as the fallback candidate source.
     pub fn scan_arena(&self, needle: &[u8], out: &mut Vec<u32>) {
         out.clear();
         if needle.is_empty() || needle.len() > self.arena.len() {
@@ -193,8 +315,6 @@ impl<'a> IndexView<'a> {
         let offs = self.arena_off;
         let n_names = offs.len() - 1;
         let finder = memchr::memmem::Finder::new(needle);
-        // Matches arrive in ascending offset order; advance the name index
-        // linearly instead of binary-searching per match.
         let mut id = 0usize;
         for o in finder.find_iter(self.arena) {
             while id < n_names && (offs[id + 1] as usize) <= o {
@@ -221,12 +341,16 @@ pub struct BuiltIndex {
     pub child_rank: Vec<u32>,
     pub child_ids: Vec<u32>,
     pub sorted_names: Vec<u32>,
+    pub lc_sorted: Vec<u32>,
+    pub lc_count: Vec<u64>,
     pub py_arena: Vec<u8>,
     pub py_off: Vec<u32>,
     pub names_blob: Vec<u8>,
     pub names_off: Vec<u32>,
     pub roots: Vec<String>,
     pub meta: IndexMeta,
+    pub gram: GramData,
+    pub py_gram: GramData,
 }
 
 impl BuiltIndex {
@@ -236,22 +360,33 @@ impl BuiltIndex {
     }
 
     pub fn from_crawl(roots: Vec<String>, res: CrawlResult) -> BuiltIndex {
+        let timing = std::env::var_os("ME_TIMING").is_some();
+        let t_start = std::time::Instant::now();
+        let mut t_last = t_start;
+        macro_rules! stage {
+            ($name:expr) => {
+                if timing {
+                    let now = std::time::Instant::now();
+                    eprintln!("[timing] {:>12}: {:>7.2}s", $name, now.duration_since(t_last).as_secs_f64());
+                    t_last = now;
+                }
+            };
+        }
         let CrawlResult {
             entries,
             names,
             stats,
         } = res;
 
-        let mut arena = Vec::with_capacity(names.len() * 20);
+        let mut arena = Vec::with_capacity(names.len() * 24);
         let mut arena_off = Vec::with_capacity(names.len() + 1);
         let mut py_arena: Vec<u8> = Vec::new();
         let mut py_off: Vec<u32> = Vec::with_capacity(names.len() + 1);
-        let mut names_blob = Vec::with_capacity(names.len() * 20);
+        let mut names_blob = Vec::with_capacity(names.len() * 24);
         let mut names_off = Vec::with_capacity(names.len() + 1);
         for n in &names {
             arena_off.push(arena.len() as u32);
-            // Lowercased copy: the query engine scans this one flat buffer
-            // case-insensitively with SIMD; display names keep their case.
+            // Lowercased copy: the match engine works on this flat buffer.
             arena.extend(n.as_bytes().iter().map(|b| b.to_ascii_lowercase()));
             arena.push(0);
 
@@ -267,6 +402,7 @@ impl BuiltIndex {
         py_off.push(py_arena.len() as u32);
         names_off.push(names_blob.len() as u32);
         drop(names);
+        stage!("arenas");
 
         // CSR index: entry ids grouped by name id.
         let n_names = arena_off.len() - 1;
@@ -285,6 +421,7 @@ impl BuiltIndex {
             *slot += 1;
         }
 
+        stage!("rank+ids");
         // CSR index by parent (root children land in slot n_entries).
         let n = entries.len();
         let mut child_rank = vec![0u32; n + 2];
@@ -304,6 +441,7 @@ impl BuiltIndex {
             *slot += 1;
         }
 
+        stage!("child csr");
         // Name ids sorted by original bytes, for exact lookups.
         let mut sorted_names: Vec<u32> = (0..n_names as u32).collect();
         {
@@ -315,6 +453,52 @@ impl BuiltIndex {
                 &blob[a..b - 1]
             };
             sorted_names.sort_unstable_by(|&a, &b| name(a).cmp(name(b)));
+        }
+
+        stage!("sorted names");
+        // Name ids sorted by lowercased bytes + prefix sums of entry counts:
+        // answers `^prefix` queries from a contiguous range.
+        let mut lc_sorted: Vec<u32> = (0..n_names as u32).collect();
+        {
+            let ar = &arena;
+            let ao = &arena_off;
+            let lowname = |id: u32| -> &[u8] {
+                let a = ao[id as usize] as usize;
+                let b = ao[id as usize + 1] as usize;
+                &ar[a..b - 1]
+            };
+            lc_sorted.sort_unstable_by(|&a, &b| lowname(a).cmp(lowname(b)));
+        }
+        let mut lc_count: Vec<u64> = Vec::with_capacity(n_names + 1);
+        {
+            let mut acc = 0u64;
+            lc_count.push(0);
+            for &id in &lc_sorted {
+                acc += (rank[id as usize + 1] - rank[id as usize]) as u64;
+                lc_count.push(acc);
+            }
+        }
+
+        stage!("lc table");
+        // N-gram indexes: names and pinyin initials share the builder.
+        let gram = crate::ngram::build(
+            &arena,
+            &arena_off,
+            &rank,
+            crate::ngram::RankMode::ByNameLen,
+            None,
+        );
+        stage!("name gram");
+        let py_gram = crate::ngram::build(
+            &py_arena,
+            &py_off,
+            &rank,
+            crate::ngram::RankMode::ByIdDesc,
+            Some((&arena, &arena_off)),
+        );
+        stage!("py gram");
+        if timing {
+            eprintln!("[timing] from_crawl total: {:.2}s", t_start.elapsed().as_secs_f64());
         }
 
         let meta = IndexMeta {
@@ -337,12 +521,16 @@ impl BuiltIndex {
             child_rank,
             child_ids,
             sorted_names,
+            lc_sorted,
+            lc_count,
             py_arena,
             py_off,
             names_blob,
             names_off,
             roots,
             meta,
+            gram,
+            py_gram,
         }
     }
 
@@ -356,13 +544,40 @@ impl BuiltIndex {
             child_rank: &self.child_rank,
             child_ids: &self.child_ids,
             sorted_names: &self.sorted_names,
+            lc_sorted: &self.lc_sorted,
+            lc_count: &self.lc_count,
             py_arena: &self.py_arena,
             py_off: &self.py_off,
             names_blob: &self.names_blob,
             names_off: &self.names_off,
             roots: &self.roots,
             meta: &self.meta,
+            gram: owned_gram_view(&self.gram),
+            py_gram: owned_gram_view(&self.py_gram),
         }
+    }
+}
+
+fn owned_gram_view(g: &GramData) -> GramView<'_> {
+    GramView {
+        gram_off: &g.gram_off,
+        gram_data: &g.gram_data,
+        tri_keys: &g.tri_keys,
+        tri_off: &g.tri_off,
+        quad_keys: &g.quad_keys,
+        quad_off: &g.quad_off,
+        accel: &g.accel,
+        n_accel_slots: g.n_accel_slots as usize,
+        byte_slot: &g.byte_slot,
+        bi_slot: &g.bi_slot,
+        tri_slot_keys: &g.tri_slot_keys,
+        tri_slot: &g.tri_slot,
+        quad_slot_keys: &g.quad_slot_keys,
+        quad_slot: &g.quad_slot,
+        ext_keys: &g.ext_keys,
+        ext_key_off: &g.ext_key_off,
+        ext_off: &g.ext_off,
+        ext_data: &g.ext_data,
     }
 }
 
@@ -374,43 +589,18 @@ pub fn unix_now() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// File format
+// Serialization
 // ---------------------------------------------------------------------------
 
-const MAGIC: &[u8; 8] = b"MEIDX3\0\0";
-const HEADER_LEN: usize = 224;
-const VERSION: u32 = 3;
-
-fn put_u32(b: &mut [u8], off: usize, v: u32) {
-    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-fn put_u64(b: &mut [u8], off: usize, v: u64) {
-    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-fn get_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-fn get_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
-}
-
-fn align8(x: usize) -> usize {
-    (x + 7) & !7
+struct SectionPlan {
+    id: u32,
+    off: usize,
+    len: usize,
 }
 
 impl BuiltIndex {
-    /// Serialize to `path` atomically (temp file + rename). Sections are
-    /// streamed straight to the file so no second copy of the index has to be
-    /// materialised in memory (that copy used to cost ~200MB at peak).
+    /// Serialize to `path` atomically (temp file + rename), streaming each
+    /// section straight to disk: no second copy of the index in memory.
     pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
         use std::io::{BufWriter, Write};
         #[cfg(not(target_endian = "little"))]
@@ -425,83 +615,174 @@ impl BuiltIndex {
             }
             v
         };
-        let roots_count = self.roots.len() as u32;
-        let roots_len = roots_blob.len() as u32;
 
-        let off_arena = align8(HEADER_LEN + roots_blob.len());
-        let off_arena_off = align8(off_arena + self.arena.len());
-        let off_entries = align8(off_arena_off + self.arena_off.len() * 4);
-        let off_rank = align8(off_entries + self.entries.len() * std::mem::size_of::<Entry>());
-        let off_ids = align8(off_rank + self.rank.len() * 4);
-        let off_child_rank = align8(off_ids + self.ids.len() * 4);
-        let off_child_ids = align8(off_child_rank + self.child_rank.len() * 4);
-        let off_sorted_names = align8(off_child_ids + self.child_ids.len() * 4);
-        let off_py_arena = align8(off_sorted_names + self.sorted_names.len() * 4);
-        let off_py_off = align8(off_py_arena + self.py_arena.len());
-        let off_names_blob = align8(off_py_off + self.py_off.len() * 4);
-        let off_names_off = align8(off_names_blob + self.names_blob.len());
+        // ---- plan sections in memory-neutral slices ------------------------
+        const TOTAL_SECTIONS: usize = 15 + 2 * G_COUNT as usize;
+        let mut plan: Vec<SectionPlan> = Vec::with_capacity(TOTAL_SECTIONS);
+        let mut cur = align8(TABLE_HEADER + TOTAL_SECTIONS * SECTION_REC);
+        let mut add = |id: u32, len: usize| -> usize {
+            cur = align8(cur);
+            let off = cur;
+            plan.push(SectionPlan { id, off, len });
+            cur = off + len;
+            off
+        };
 
-        let mut header = vec![0u8; HEADER_LEN];
+        let off_arena = add(S_ARENA, self.arena.len());
+        let off_arena_off = add(S_ARENA_OFF, self.arena_off.len() * 4);
+        let off_entries = add(S_ENTRIES, self.entries.len() * 24);
+        let off_rank = add(S_RANK, self.rank.len() * 4);
+        let off_ids = add(S_IDS, self.ids.len() * 4);
+        let off_child_rank = add(S_CHILD_RANK, self.child_rank.len() * 4);
+        let off_child_ids = add(S_CHILD_IDS, self.child_ids.len() * 4);
+        let off_sorted = add(S_SORTED_NAMES, self.sorted_names.len() * 4);
+        let off_py_arena = add(S_PY_ARENA, self.py_arena.len());
+        let off_py_off = add(S_PY_OFF, self.py_off.len() * 4);
+        let off_names_blob = add(S_NAMES_BLOB, self.names_blob.len());
+        let off_names_off = add(S_NAMES_OFF, self.names_off.len() * 4);
+        let off_roots = add(S_ROOTS, roots_blob.len());
+        let off_lc_sorted = add(S_LC_SORTED, self.lc_sorted.len() * 4);
+        let off_lc_count = add(S_LC_COUNT, self.lc_count.len() * 8);
+        let _ = off_arena;
+        let _ = (off_arena_off, off_entries, off_rank, off_ids);
+        let _ = (off_child_rank, off_child_ids, off_sorted, off_py_arena);
+        let _ = (off_py_off, off_names_blob, off_names_off, off_roots);
+
+        let mut add_gram = |base: u32, g: &GramData| {
+            add(base + G_GRAM_OFF, g.gram_off.len() * 4);
+            add(base + G_GRAM_DATA, g.gram_data.len());
+            add(base + G_TRI_KEYS, g.tri_keys.len() * 4);
+            add(base + G_TRI_OFF, g.tri_off.len() * 4);
+            add(base + G_ACCEL, g.accel.len());
+            add(base + G_BYTE_SLOT, 256 * 4);
+            add(base + G_BI_SLOT, 65536 * 4);
+            add(base + G_TRI_SLOT_KEYS, g.tri_slot_keys.len() * 4);
+            add(base + G_TRI_SLOT, g.tri_slot.len() * 4);
+            add(base + G_QUAD_SLOT_KEYS, g.quad_slot_keys.len() * 4);
+            add(base + G_QUAD_SLOT, g.quad_slot.len() * 4);
+            add(base + G_EXT_KEYS, g.ext_keys.len());
+            add(base + G_EXT_KEY_OFF, g.ext_key_off.len() * 4);
+            add(base + G_EXT_OFF, g.ext_off.len() * 4);
+            add(base + G_EXT_DATA, g.ext_data.len());
+            add(base + G_QUAD_KEYS, g.quad_keys.len() * 4);
+            add(base + G_QUAD_OFF, g.quad_off.len() * 4);
+        };
+        add_gram(GRAM_BASE, &self.gram);
+        add_gram(PY_GRAM_BASE, &self.py_gram);
+        assert_eq!(plan.len(), TOTAL_SECTIONS);
+
+        // ---- header + table -------------------------------------------------
+        let n_sections = plan.len() as u32;
+        let mut header = vec![0u8; TABLE_HEADER];
         header[0..8].copy_from_slice(MAGIC);
-        put_u64(&mut header, 8, self.entries.len() as u64);
-        put_u64(&mut header, 16, (self.arena_off.len() - 1) as u64);
-        put_u64(&mut header, 24, self.arena.len() as u64);
-        put_u64(&mut header, 32, self.names_blob.len() as u64);
-        put_u64(&mut header, 40, self.meta.built_at);
-        put_u64(&mut header, 48, self.meta.crawl_nanos);
-        put_u64(&mut header, 56, self.meta.dirs);
-        put_u64(&mut header, 64, self.meta.files);
-        put_u64(&mut header, 72, self.meta.links);
-        put_u64(&mut header, 80, self.meta.other);
-        put_u64(&mut header, 88, self.meta.unreadable);
-        put_u32(&mut header, 96, roots_count);
-        put_u32(&mut header, 100, roots_len);
-        put_u32(&mut header, 104, self.meta.threads);
-        put_u32(&mut header, 108, VERSION);
-        put_u64(&mut header, 112, off_arena as u64);
-        put_u64(&mut header, 120, off_arena_off as u64);
-        put_u64(&mut header, 128, off_entries as u64);
-        put_u64(&mut header, 136, off_rank as u64);
-        put_u64(&mut header, 144, off_ids as u64);
-        put_u64(&mut header, 152, off_names_blob as u64);
-        put_u64(&mut header, 160, off_names_off as u64);
-        put_u64(&mut header, 168, HEADER_LEN as u64);
-        put_u64(&mut header, 176, off_child_rank as u64);
-        put_u64(&mut header, 184, off_child_ids as u64);
-        put_u64(&mut header, 192, off_sorted_names as u64);
-        put_u64(&mut header, 200, off_py_arena as u64);
-        put_u64(&mut header, 208, off_py_off as u64);
-        put_u64(&mut header, 216, self.py_arena.len() as u64);
+        put_u32(&mut header, 8, VERSION);
+        put_u32(&mut header, 12, n_sections);
+        put_u64(&mut header, 16, self.meta.built_at);
+        put_u64(&mut header, 24, self.meta.crawl_nanos);
+        put_u64(&mut header, 32, self.meta.dirs);
+        put_u64(&mut header, 40, self.meta.files);
+        put_u64(&mut header, 48, self.meta.links);
+        put_u64(&mut header, 56, self.meta.other);
+        put_u64(&mut header, 64, self.meta.unreadable);
+        put_u64(&mut header, 72, self.entries.len() as u64);
+        put_u64(&mut header, 80, (self.arena_off.len() - 1) as u64);
+        put_u64(&mut header, 88, roots_blob.len() as u64);
+        put_u32(&mut header, 96, self.roots.len() as u32);
+        put_u32(&mut header, 100, self.meta.threads);
+        let mut table = vec![0u8; plan.len() * SECTION_REC];
+        for (i, s) in plan.iter().enumerate() {
+            let o = i * SECTION_REC;
+            put_u32(&mut table, o, s.id);
+            put_u32(&mut table, o + 4, 0);
+            put_u64(&mut table, o + 8, s.off as u64);
+            put_u64(&mut table, o + 16, s.len as u64);
+        }
 
+        // ---- stream sections ------------------------------------------------
         let tmp = path.with_extension("tmp");
         let file = std::fs::File::create(&tmp)?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let mut pos: usize = 0;
-
         w.write_all(&header)?;
-        pos += HEADER_LEN;
-        w.write_all(&roots_blob)?;
-        pos += roots_blob.len();
+        w.write_all(&table)?;
+        pos += TABLE_HEADER + table.len();
 
-        put_padded(&mut w, &mut pos, off_arena, &self.arena)?;
-        put_padded(&mut w, &mut pos, off_arena_off, u32_bytes(&self.arena_off))?;
-        // Entry is #[repr(C)] with no padding: name/parent/mtime, root/kind/flags, size.
+        let mut emit = |w: &mut BufWriter<std::fs::File>,
+                        pos: &mut usize,
+                        target: usize,
+                        bytes: &[u8]|
+         -> io::Result<()> {
+            if target > *pos {
+                let pad = target - *pos;
+                debug_assert!(pad <= 8);
+                w.write_all(&[0u8; 8][..pad])?;
+                *pos = target;
+            }
+            w.write_all(bytes)?;
+            *pos += bytes.len();
+            Ok(())
+        };
+
+        emit(&mut w, &mut pos, off_arena, &self.arena)?;
+        emit(&mut w, &mut pos, off_arena_off, u32_bytes(&self.arena_off))?;
         let ebytes = unsafe {
             std::slice::from_raw_parts(
                 self.entries.as_ptr() as *const u8,
                 self.entries.len() * std::mem::size_of::<Entry>(),
             )
         };
-        put_padded(&mut w, &mut pos, off_entries, ebytes)?;
-        put_padded(&mut w, &mut pos, off_rank, u32_bytes(&self.rank))?;
-        put_padded(&mut w, &mut pos, off_ids, u32_bytes(&self.ids))?;
-        put_padded(&mut w, &mut pos, off_child_rank, u32_bytes(&self.child_rank))?;
-        put_padded(&mut w, &mut pos, off_child_ids, u32_bytes(&self.child_ids))?;
-        put_padded(&mut w, &mut pos, off_sorted_names, u32_bytes(&self.sorted_names))?;
-        put_padded(&mut w, &mut pos, off_py_arena, &self.py_arena)?;
-        put_padded(&mut w, &mut pos, off_py_off, u32_bytes(&self.py_off))?;
-        put_padded(&mut w, &mut pos, off_names_blob, &self.names_blob)?;
-        put_padded(&mut w, &mut pos, off_names_off, u32_bytes(&self.names_off))?;
+        emit(&mut w, &mut pos, off_entries, ebytes)?;
+        emit(&mut w, &mut pos, off_rank, u32_bytes(&self.rank))?;
+        emit(&mut w, &mut pos, off_ids, u32_bytes(&self.ids))?;
+        emit(&mut w, &mut pos, off_child_rank, u32_bytes(&self.child_rank))?;
+        emit(&mut w, &mut pos, off_child_ids, u32_bytes(&self.child_ids))?;
+        emit(&mut w, &mut pos, off_sorted, u32_bytes(&self.sorted_names))?;
+        emit(&mut w, &mut pos, off_py_arena, &self.py_arena)?;
+        emit(&mut w, &mut pos, off_py_off, u32_bytes(&self.py_off))?;
+        emit(&mut w, &mut pos, off_names_blob, &self.names_blob)?;
+        emit(&mut w, &mut pos, off_names_off, u32_bytes(&self.names_off))?;
+        emit(&mut w, &mut pos, off_roots, &roots_blob)?;
+        emit(&mut w, &mut pos, off_lc_sorted, u32_bytes(&self.lc_sorted))?;
+        let lc_bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.lc_count.as_ptr() as *const u8,
+                self.lc_count.len() * 8,
+            )
+        };
+        emit(&mut w, &mut pos, off_lc_count, lc_bytes)?;
+
+        let mut emit_gram = |w: &mut BufWriter<std::fs::File>,
+                             pos: &mut usize,
+                             base: u32,
+                             g: &GramData|
+         -> io::Result<()> {
+            let at = |id: u32| -> usize {
+                plan.iter()
+                    .find(|s| s.id == base + id)
+                    .map(|s| s.off)
+                    .unwrap_or(0)
+            };
+            emit(w, pos, at(G_GRAM_OFF), u32_bytes(&g.gram_off))?;
+            emit(w, pos, at(G_GRAM_DATA), &g.gram_data)?;
+            emit(w, pos, at(G_TRI_KEYS), u32_bytes(&g.tri_keys))?;
+            emit(w, pos, at(G_TRI_OFF), u32_bytes(&g.tri_off))?;
+            emit(w, pos, at(G_ACCEL), &g.accel)?;
+            emit(w, pos, at(G_BYTE_SLOT), u32_bytes(&g.byte_slot))?;
+            emit(w, pos, at(G_BI_SLOT), u32_bytes(&g.bi_slot))?;
+            emit(w, pos, at(G_TRI_SLOT_KEYS), u32_bytes(&g.tri_slot_keys))?;
+            emit(w, pos, at(G_TRI_SLOT), u32_bytes(&g.tri_slot))?;
+            emit(w, pos, at(G_QUAD_SLOT_KEYS), u32_bytes(&g.quad_slot_keys))?;
+            emit(w, pos, at(G_QUAD_SLOT), u32_bytes(&g.quad_slot))?;
+            emit(w, pos, at(G_EXT_KEYS), &g.ext_keys)?;
+            emit(w, pos, at(G_EXT_KEY_OFF), u32_bytes(&g.ext_key_off))?;
+            emit(w, pos, at(G_EXT_OFF), u32_bytes(&g.ext_off))?;
+            emit(w, pos, at(G_EXT_DATA), &g.ext_data)?;
+            emit(w, pos, at(G_QUAD_KEYS), u32_bytes(&g.quad_keys))?;
+            emit(w, pos, at(G_QUAD_OFF), u32_bytes(&g.quad_off))?;
+            Ok(())
+        };
+        emit_gram(&mut w, &mut pos, GRAM_BASE, &self.gram)?;
+        emit_gram(&mut w, &mut pos, PY_GRAM_BASE, &self.py_gram)?;
 
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_data().ok();
@@ -511,51 +792,24 @@ impl BuiltIndex {
     }
 }
 
-/// Write `bytes` at absolute file offset `target`, zero-padding the gap
-/// (always < 8 bytes because sections are 8-byte aligned).
-fn put_padded(w: &mut impl io::Write, pos: &mut usize, target: usize, bytes: &[u8]) -> io::Result<()> {
-    if target > *pos {
-        let pad = target - *pos;
-        debug_assert!(pad <= 8);
-        w.write_all(&[0u8; 8][..pad])?;
-        *pos = target;
-    }
-    w.write_all(bytes)?;
-    *pos += bytes.len();
-    Ok(())
-}
-
 #[inline]
 fn u32_bytes(v: &[u32]) -> &[u8] {
-    // Little-endian host: the in-memory representation is the file format.
     debug_assert!(cfg!(target_endian = "little"));
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
+// ---------------------------------------------------------------------------
+// Mapped index
+// ---------------------------------------------------------------------------
 
-/// Read-only memory map of a persisted index.
 pub struct MappedIndex {
     base: *mut c_void,
     len: usize,
     meta: IndexMeta,
     roots: Vec<String>,
-    off_arena: usize,
-    off_arena_off: usize,
-    off_entries: usize,
-    off_rank: usize,
-    off_ids: usize,
-    off_child_rank: usize,
-    off_child_ids: usize,
-    off_sorted_names: usize,
-    off_py_arena: usize,
-    off_py_off: usize,
-    py_arena_len: usize,
-    off_names_blob: usize,
-    off_names_off: usize,
+    sections: Vec<(u32, usize, usize)>,
     n_entries: usize,
     n_names: usize,
-    arena_len: usize,
-    names_len: usize,
 }
 
 // The mapping is immutable for the lifetime of the struct.
@@ -566,7 +820,7 @@ impl MappedIndex {
     pub fn open(path: &std::path::Path) -> io::Result<MappedIndex> {
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len() as usize;
-        if len < HEADER_LEN {
+        if len < TABLE_HEADER {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "index too small"));
         }
         let fd = file.as_raw_fd();
@@ -584,55 +838,76 @@ impl MappedIndex {
             return Err(io::Error::last_os_error());
         }
         let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
+        let fail = |base: *mut c_void, msg: &str| -> io::Error {
+            unsafe { libc::munmap(base, len) };
+            io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+        };
         if &bytes[0..8] != MAGIC {
-            unsafe { libc::munmap(base, len) };
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
+            return Err(fail(base, "bad magic"));
         }
-        if get_u32(bytes, 108) != VERSION {
-            unsafe { libc::munmap(base, len) };
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad version"));
+        if get_u32(bytes, 8) != VERSION {
+            return Err(fail(base, "bad version"));
         }
+        let n_sections = get_u32(bytes, 12) as usize;
+        let table_end = TABLE_HEADER + n_sections * SECTION_REC;
+        if table_end > len {
+            return Err(fail(base, "table truncated"));
+        }
+        let mut sections = Vec::with_capacity(n_sections);
+        for i in 0..n_sections {
+            let o = TABLE_HEADER + i * SECTION_REC;
+            let id = get_u32(bytes, o);
+            let off = get_u64(bytes, o + 8) as usize;
+            let slen = get_u64(bytes, o + 16) as usize;
+            if off.checked_add(slen).map_or(true, |e| e > len) {
+                return Err(fail(base, "section out of range"));
+            }
+            sections.push((id, off, slen));
+        }
+        sections.sort_unstable_by_key(|s| s.0);
+        if sections.iter().filter(|s| s.0 == S_ARENA).count() != 1 {
+            return Err(fail(base, "missing sections"));
+        }
+
+        let meta = IndexMeta {
+            built_at: get_u64(bytes, 16),
+            crawl_nanos: get_u64(bytes, 24),
+            dirs: get_u64(bytes, 32),
+            files: get_u64(bytes, 40),
+            links: get_u64(bytes, 48),
+            other: get_u64(bytes, 56),
+            unreadable: get_u64(bytes, 64),
+            threads: get_u32(bytes, 100),
+        };
+        let n_entries = get_u64(bytes, 72) as usize;
+        let n_names = get_u64(bytes, 80) as usize;
+        let roots_len = get_u64(bytes, 88) as usize;
         let roots_count = get_u32(bytes, 96) as usize;
-        let roots_off = get_u64(bytes, 168) as usize;
-        let roots_len = get_u32(bytes, 100) as usize;
-        let roots = bytes[roots_off..roots_off + roots_len]
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .take(roots_count)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
+        let (roff, rlen) = sections
+            .iter()
+            .find(|s| s.0 == S_ROOTS)
+            .map(|s| (s.1, s.2))
+            .unwrap_or((0, 0));
+        let _ = roots_len;
+        let roots: Vec<String> = if rlen == 0 {
+            Vec::new()
+        } else {
+            bytes[roff..roff + rlen]
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .take(roots_count)
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        };
 
         Ok(MappedIndex {
             base,
             len,
-            meta: IndexMeta {
-                built_at: get_u64(bytes, 40),
-                crawl_nanos: get_u64(bytes, 48),
-                dirs: get_u64(bytes, 56),
-                files: get_u64(bytes, 64),
-                links: get_u64(bytes, 72),
-                other: get_u64(bytes, 80),
-                unreadable: get_u64(bytes, 88),
-                threads: get_u32(bytes, 104),
-            },
+            meta,
             roots,
-            off_arena: get_u64(bytes, 112) as usize,
-            off_arena_off: get_u64(bytes, 120) as usize,
-            off_entries: get_u64(bytes, 128) as usize,
-            off_rank: get_u64(bytes, 136) as usize,
-            off_ids: get_u64(bytes, 144) as usize,
-            off_names_blob: get_u64(bytes, 152) as usize,
-            off_names_off: get_u64(bytes, 160) as usize,
-            off_child_rank: get_u64(bytes, 176) as usize,
-            off_child_ids: get_u64(bytes, 184) as usize,
-            off_sorted_names: get_u64(bytes, 192) as usize,
-            off_py_arena: get_u64(bytes, 200) as usize,
-            off_py_off: get_u64(bytes, 208) as usize,
-            py_arena_len: get_u64(bytes, 216) as usize,
-            n_entries: get_u64(bytes, 8) as usize,
-            n_names: get_u64(bytes, 16) as usize,
-            arena_len: get_u64(bytes, 24) as usize,
-            names_len: get_u64(bytes, 32) as usize,
+            sections,
+            n_entries,
+            n_names,
         })
     }
 
@@ -640,27 +915,87 @@ impl MappedIndex {
         unsafe { std::slice::from_raw_parts(self.base as *const u8, self.len) }
     }
 
+    #[inline]
+    fn sec(&self, id: u32) -> (usize, usize) {
+        match self.sections.binary_search_by_key(&id, |s| s.0) {
+            Ok(i) => (self.sections[i].1, self.sections[i].2),
+            Err(_) => (0, 0),
+        }
+    }
+
+    #[inline]
+    fn sl(&self, id: u32) -> &[u8] {
+        let (o, l) = self.sec(id);
+        &self.bytes()[o..o + l]
+    }
+
+    #[inline]
+    fn u32s(&self, id: u32) -> &[u32] {
+        let b = self.sl(id);
+        assert!(b.len() % 4 == 0);
+        unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len() / 4) }
+    }
+
+    fn gram_view(&self, base: u32) -> GramView<'_> {
+        let accel = self.sl(base + G_ACCEL);
+        let n_slots = if SLOT_SIZE == 0 { 0 } else { accel.len() / SLOT_SIZE };
+        GramView {
+            gram_off: self.u32s(base + G_GRAM_OFF),
+            gram_data: self.sl(base + G_GRAM_DATA),
+            tri_keys: self.u32s(base + G_TRI_KEYS),
+            tri_off: self.u32s(base + G_TRI_OFF),
+            quad_keys: self.u32s(base + G_QUAD_KEYS),
+            quad_off: self.u32s(base + G_QUAD_OFF),
+            accel,
+            n_accel_slots: n_slots,
+            byte_slot: self.u32s(base + G_BYTE_SLOT),
+            bi_slot: self.u32s(base + G_BI_SLOT),
+            tri_slot_keys: self.u32s(base + G_TRI_SLOT_KEYS),
+            tri_slot: self.u32s(base + G_TRI_SLOT),
+            quad_slot_keys: self.u32s(base + G_QUAD_SLOT_KEYS),
+            quad_slot: self.u32s(base + G_QUAD_SLOT),
+            ext_keys: self.sl(base + G_EXT_KEYS),
+            ext_key_off: self.u32s(base + G_EXT_KEY_OFF),
+            ext_off: self.u32s(base + G_EXT_OFF),
+            ext_data: self.sl(base + G_EXT_DATA),
+        }
+    }
+
     pub fn view(&self) -> IndexView<'_> {
-        let b = self.bytes();
-        let n = self.n_names;
-        let e = self.n_entries;
+        let entries = {
+            let b = self.sl(S_ENTRIES);
+            assert!(b.len() % std::mem::size_of::<Entry>() == 0);
+            unsafe {
+                std::slice::from_raw_parts(
+                    b.as_ptr() as *const Entry,
+                    b.len() / std::mem::size_of::<Entry>(),
+                )
+            }
+        };
+        debug_assert_eq!(entries.len(), self.n_entries);
         IndexView {
-            arena: &b[self.off_arena..self.off_arena + self.arena_len],
-            arena_off: as_u32_slice(&b[self.off_arena_off..self.off_arena_off + (n + 1) * 4]),
-            entries: as_entry_slice(
-                &b[self.off_entries..self.off_entries + e * std::mem::size_of::<Entry>()],
-            ),
-            rank: as_u32_slice(&b[self.off_rank..self.off_rank + (n + 1) * 4]),
-            ids: as_u32_slice(&b[self.off_ids..self.off_ids + e * 4]),
-            child_rank: as_u32_slice(&b[self.off_child_rank..self.off_child_rank + (e + 2) * 4]),
-            child_ids: as_u32_slice(&b[self.off_child_ids..self.off_child_ids + e * 4]),
-            sorted_names: as_u32_slice(&b[self.off_sorted_names..self.off_sorted_names + n * 4]),
-            py_arena: &b[self.off_py_arena..self.off_py_arena + self.py_arena_len],
-            py_off: as_u32_slice(&b[self.off_py_off..self.off_py_off + (n + 1) * 4]),
-            names_blob: &b[self.off_names_blob..self.off_names_blob + self.names_len],
-            names_off: as_u32_slice(&b[self.off_names_off..self.off_names_off + (n + 1) * 4]),
+            arena: self.sl(S_ARENA),
+            arena_off: self.u32s(S_ARENA_OFF),
+            entries,
+            rank: self.u32s(S_RANK),
+            ids: self.u32s(S_IDS),
+            child_rank: self.u32s(S_CHILD_RANK),
+            child_ids: self.u32s(S_CHILD_IDS),
+            sorted_names: self.u32s(S_SORTED_NAMES),
+            lc_sorted: self.u32s(S_LC_SORTED),
+            lc_count: {
+                let b = self.sl(S_LC_COUNT);
+                assert!(b.len() % 8 == 0);
+                unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u64, b.len() / 8) }
+            },
+            py_arena: self.sl(S_PY_ARENA),
+            py_off: self.u32s(S_PY_OFF),
+            names_blob: self.sl(S_NAMES_BLOB),
+            names_off: self.u32s(S_NAMES_OFF),
             roots: &self.roots,
             meta: &self.meta,
+            gram: self.gram_view(GRAM_BASE),
+            py_gram: self.gram_view(PY_GRAM_BASE),
         }
     }
 }
@@ -670,23 +1005,6 @@ impl Drop for MappedIndex {
         unsafe {
             libc::munmap(self.base, self.len);
         }
-    }
-}
-
-fn as_u32_slice(b: &[u8]) -> &[u32] {
-    assert!(b.len() % 4 == 0);
-    // The on-disk layout is little-endian and 8-byte aligned, so a borrowed
-    // slice is valid on every platform this ships for.
-    unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len() / 4) }
-}
-
-fn as_entry_slice(b: &[u8]) -> &[Entry] {
-    assert!(b.len() % std::mem::size_of::<Entry>() == 0);
-    unsafe {
-        std::slice::from_raw_parts(
-            b.as_ptr() as *const Entry,
-            b.len() / std::mem::size_of::<Entry>(),
-        )
     }
 }
 
@@ -743,6 +1061,22 @@ impl<'a> LiveIndex<'a> {
         }
     }
 
+    /// Pinyin initials of a name (empty for overlay names without CJK).
+    #[inline]
+    pub fn py_bytes(&self, id: u32) -> &'a [u8] {
+        let bn = self.ov.base_n_names;
+        if id < bn {
+            self.base.py_bytes(id)
+        } else {
+            let local = (id - bn) as usize;
+            if local < self.ov.py_off.len() {
+                self.ov.py_bytes(local as u32)
+            } else {
+                &[]
+            }
+        }
+    }
+
     #[inline]
     pub fn entries_for_name(&self, id: u32) -> EntryIds<'a> {
         let a = if id < self.ov.base_n_names {
@@ -768,6 +1102,17 @@ impl<'a> LiveIndex<'a> {
         crate::overlay::raw_entry(&self.base, self.ov, eid)
     }
 
+    /// Live entry count of a name id: base CSR count + overlay delta.
+    #[inline]
+    pub fn live_count(&self, name_id: u32) -> i64 {
+        let base = if name_id < self.ov.base_n_names {
+            self.base.base_count(name_id) as i64
+        } else {
+            0
+        };
+        base + self.ov.delta.get(&name_id).copied().unwrap_or(0)
+    }
+
     pub fn path_of(&self, eid: u32) -> String {
         let mut parts: Vec<&str> = Vec::with_capacity(8);
         let mut e = self.raw_entry(eid);
@@ -790,7 +1135,7 @@ impl<'a> LiveIndex<'a> {
         out
     }
 
-    /// Base arena + overlay arena scanned in one go.
+    /// Base arena + overlay arena scanned in one go (legacy fallback path).
     pub fn scan_arena(&self, needle: &[u8], out: &mut Vec<u32>) {
         self.base.scan_arena(needle, out);
         let bn = self.ov.base_n_names;

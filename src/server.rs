@@ -217,66 +217,106 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 // Request handling
 // ---------------------------------------------------------------------------
 
-fn respond(stream: &mut TcpStream, status: &str, body: &str) {
-    let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status,
-        body.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
-    let _ = stream.flush();
+#[inline]
+fn find_header_end(b: &[u8]) -> Option<usize> {
+    b.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0u8; 8192];
-    let mut n = 0usize;
+/// Write a complete HTTP/1.1 response (head + body) into `out`.
+#[inline]
+fn write_response(out: &mut Vec<u8>, status: &str, body: &str) {
+    out.clear();
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(status.as_bytes());
+    out.extend_from_slice(
+        b"\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ",
+    );
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    let mut n = body.len();
     loop {
-        match stream.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => {
-                n += k;
-                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") || n == buf.len() {
-                    break;
-                }
-            }
-            Err(_) => return,
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
     }
-    let head = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = head.split("\r\n");
-    let req_line = match lines.next() {
-        Some(l) => l,
-        None => return,
-    };
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    if method != "GET" {
-        return respond(&mut stream, "405 Method Not Allowed", r#"{"error":"method"}"#);
-    }
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target, ""),
-    };
+    out.extend_from_slice(&tmp[i..]);
+    out.extend_from_slice(b"\r\nCache-Control: no-store\r\n\r\n");
+    out.extend_from_slice(body.as_bytes());
+}
 
-    // Auth: Authorization: Bearer <token>
-    let mut authed = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("authorization") {
-                let v = v.trim();
-                if let Some(tok) = v.strip_prefix("Bearer ") {
-                    authed = tok == shared.token;
+/// Persistent connection handler: one thread per client connection, multiple
+/// sequential requests per connection (uTools keeps a keep-alive agent).
+fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let mut out: Vec<u8> = Vec::with_capacity(2048);
+    loop {
+        let head_end = loop {
+            if let Some(p) = find_header_end(&buf) {
+                break p;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                Err(_) => return,
+            }
+            if buf.len() > 64 * 1024 {
+                return;
+            }
+        };
+        let (method, target, close_req, authed) = {
+            let head = match std::str::from_utf8(&buf[..head_end]) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            let mut lines = head.split("\r\n");
+            let req_line = lines.next().unwrap_or("");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("/").to_string();
+            let mut close_req = false;
+            let mut authed = false;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let v = v.trim();
+                    if k.eq_ignore_ascii_case("authorization") {
+                        if let Some(t) = v.strip_prefix("Bearer ") {
+                            authed = t == shared.token;
+                        }
+                    } else if k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close") {
+                        close_req = true;
+                    }
                 }
             }
+            (method, target, close_req, authed)
+        };
+        buf.drain(..head_end + 4);
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (target.as_str(), ""),
+        };
+        if !authed {
+            write_response(&mut out, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+        } else if method != "GET" {
+            write_response(&mut out, "405 Method Not Allowed", r#"{"error":"method"}"#);
+        } else {
+            dispatch(&mut out, path, query, &shared);
+        }
+        if stream.write_all(&out).is_err() {
+            return;
+        }
+        if close_req {
+            return;
         }
     }
-    if !authed {
-        return respond(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
-    }
+}
 
+fn dispatch(out: &mut Vec<u8>, path: &str, query: &str, shared: &Arc<Shared>) {
     let holder = shared.holder();
     let base = holder.view();
     let meta = *base.meta;
@@ -323,7 +363,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
                 s.push('"');
             }
             s.push_str("]}");
-            respond(&mut stream, "200 OK", &s);
+            write_response(out, "200 OK", &s);
         }
         "/stats" => {
             let rss = rss_bytes() as f64 / 1e6;
@@ -337,20 +377,20 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
                 p50 / 1e6,
                 p95 / 1e6
             );
-            respond(&mut stream, "200 OK", &s);
+            write_response(out, "200 OK", &s);
         }
         "/rebuild" => {
             let started = trigger_rebuild(shared, "http");
             let body = if started { r#"{"rebuilding":true}"# } else { r#"{"rebuilding":false,"reason":"already running"}"# };
-            respond(&mut stream, "200 OK", body);
+            write_response(out, "200 OK", body);
         }
         "/pause" => {
             shared.paused.store(true, Ordering::Relaxed);
-            respond(&mut stream, "200 OK", r#"{"paused":true}"#);
+            write_response(out, "200 OK", r#"{"paused":true}"#);
         }
         "/resume" => {
             shared.paused.store(false, Ordering::Relaxed);
-            respond(&mut stream, "200 OK", r#"{"paused":false}"#);
+            write_response(out, "200 OK", r#"{"paused":false}"#);
         }
         "/search" => {
             let qraw = query_param(query, "q").unwrap_or_default();
@@ -396,12 +436,11 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
                 s.push('}');
             }
             s.push_str("]}");
-            respond(&mut stream, "200 OK", &s);
+            write_response(out, "200 OK", &s);
         }
-        _ => respond(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#),
+        _ => write_response(out, "404 Not Found", r#"{"error":"not_found"}"#),
     }
 }
-
 fn percentiles(v: &[u64]) -> (f64, f64) {
     if v.is_empty() {
         return (0.0, 0.0);
@@ -579,23 +618,27 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
     // blocks serving.
     watch::spawn(shared.clone(), since_when);
 
-    let mut handles = Vec::new();
-    for _ in 0..3 {
-        let shared = shared.clone();
-        let listener = listener.try_clone()?;
-        handles.push(std::thread::spawn(move || {
+    let accept_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("me-accept".into())
+        .spawn(move || {
             for conn in listener.incoming() {
                 match conn {
-                    Ok(s) => handle(s, &shared),
+                    Ok(s) => {
+                        let sh = accept_shared.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("me-conn".into())
+                            .stack_size(256 * 1024)
+                            .spawn(move || handle_conn(s, sh));
+                    }
                     Err(_) => continue,
                 }
             }
-        }));
+        })
+        .expect("accept thread");
+    loop {
+        std::thread::park();
     }
-    for h in handles {
-        let _ = h.join();
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
