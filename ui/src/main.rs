@@ -389,6 +389,7 @@ struct FlashUi {
     settings_msg: String,
     settings_section: usize,
     recording_shortcut: bool,
+    auto_settings: bool,
     settings_orig: Option<SettingsSnapshot>,
     instance: Option<SingleInstance>,
     shortcut_label: String,
@@ -441,6 +442,7 @@ impl FlashUi {
             settings_msg: String::new(),
             settings_section: 0,
             recording_shortcut: false,
+            auto_settings: false,
             settings_orig: None,
             instance: None,
             shortcut_label: String::new(),
@@ -1161,6 +1163,10 @@ impl App for FlashUi {
             self.settings_ui(ui);
             return;
         }
+        if self.auto_settings {
+            self.auto_settings = false;
+            ui.open_window(Window::named("settings"), settings_options());
+        }
         if let (Some(req_rx), Some(resp_tx)) = (self.req_rx.take(), self.resp_tx.take()) {
             let w = ui.waker();
             let _ = std::thread::Builder::new().name("fs-search".into()).spawn(move || {
@@ -1760,5 +1766,17 @@ fn main() -> Result<(), cpui::Error> {
     app.show_dock = show_dock;
     app.placeholder = placeholder;
     app.instance = instance;
+    if let Ok(q) = std::env::var("FS_DEMO_QUERY") {
+        if !q.is_empty() {
+            app.query = q;
+            app.start_search();
+        }
+    }
+    app.auto_settings = std::env::var("FS_OPEN_SETTINGS").is_ok();
+    if let Ok(sec) = std::env::var("FS_SETTINGS_SECTION") {
+        if let Ok(n) = sec.parse::<usize>() {
+            app.settings_section = n.min(3);
+        }
+    }
     cpui::run(options, app)
 }
