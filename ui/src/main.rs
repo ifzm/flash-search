@@ -682,7 +682,6 @@ impl App for MeUi {
                             .row_height(ROW_H)
                             .h(LIST_H)
                             .fill()
-                            .scrollbar_gutter()
                             .scroll_smooth()
                             .show(|ui, i| {
                                 let it = &results[i];
