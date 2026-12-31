@@ -667,7 +667,7 @@ impl App for MeUi {
                         let mut hovered: Option<usize> = None;
                         let mut menu_action: Option<(usize, u8)> = None;
                         let mut list_resp_opt = None;
-                        ui.column().w_fill().h(LIST_H + 2.0 * LIST_PAD).p(LIST_PAD).children(|ui| {
+                        ui.column().w_fill().h(LIST_H + 2.0 * LIST_PAD).pt(LIST_PAD).pb(LIST_PAD).children(|ui| {
                         let list_resp = ui
                             .list(results.len())
                             .row_height(ROW_H)
@@ -682,6 +682,7 @@ impl App for MeUi {
                                 let (_, row) = ui
                                     .row()
                                     .w_fill()
+                                    .mx(LIST_PAD)
                                     .h(ROW_H)
                                     .px(10.0)
                                     .gap(10.0)
@@ -851,6 +852,16 @@ impl App for MeUi {
                                     .text_size(11.0);
                             }
                         }
+                        ui.spacer();
+                        ui.row().gap(4.0).items_center().children(|ui| {
+                            ui.kbd("↑");
+                            ui.kbd("↓");
+                            ui.text("选择").text_color(p.faint).text_size(10.5);
+                            ui.kbd("↵");
+                            ui.text("打开").text_color(p.faint).text_size(10.5);
+                            ui.kbd("esc");
+                            ui.text("收起").text_color(p.faint).text_size(10.5);
+                        });
                     });
             });
         });
