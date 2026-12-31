@@ -739,7 +739,7 @@ fn cmd_qstat(args: &[String]) {
         let t: Vec<u8> = term.bytes().map(|b| b.to_ascii_lowercase()).collect();
         println!("term {:?} len {} alpha={}", term, t.len(), t.iter().all(|b| b.is_ascii_lowercase()));
         let g = &base.gram;
-        let slot = if t.len() <= 4 { g.slot_for_term(&t) } else { None };
+        let slot = if t.len() <= 6 { g.slot_for_term(&t) } else { None };
         println!("  lit_slot={:?} byte_slot={} bi_slot={}", slot, g.byte_slot[t[0] as usize], if t.len() >= 2 { g.bi_slot[((t[0] as usize) << 8) | t[1] as usize] } else { 0 });
         if t.len() >= 3 {
             for w in t.windows(3) {
@@ -774,7 +774,8 @@ fn cmd_qstat(args: &[String]) {
         let t0 = Instant::now();
         let r = query::search(&live, &q, 20);
         let el = t0.elapsed();
-        println!("  -> hits={} total={} names={} took={:.3}ms", r.hits.len(), r.total, r.names_matched, el.as_secs_f64() * 1e3);
+        let rl = query::legacy_search(&live, &q, 20);
+        println!("  -> new hits={} total={} names={} took={:.3}ms | legacy total={} names={}", r.hits.len(), r.total, r.names_matched, el.as_secs_f64() * 1e3, rl.total, rl.names_matched);
         // steady-state: median of 200 runs, new engine vs legacy engine
         let mut tn: Vec<u128> = Vec::with_capacity(200);
         let mut tl2: Vec<u128> = Vec::with_capacity(200);

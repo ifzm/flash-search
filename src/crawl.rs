@@ -309,6 +309,9 @@ pub fn crawl(roots: &[String], opts: &CrawlOpts) -> CrawlResult {
             .collect()
     });
 
+    // Workers are joined; hand their freed pages back before the merge arrays
+    // are allocated so the crawl's peaks do not stack.
+    crate::index::release_free_pages();
     // ---- finalize: merge name tables, densify ids --------------------------
     let mut global: HashMap<std::sync::Arc<str>, u32> = HashMap::with_capacity(1 << 20);
     let mut gnames: Vec<std::sync::Arc<str>> = Vec::with_capacity(1 << 20);

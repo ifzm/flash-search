@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use crate::index::{LiveIndex, KIND_DIR, KIND_FILE, KIND_LINK};
+use crate::index::{LiveIndex, KIND_DIR, KIND_FILE, KIND_LINK, NO_PARENT};
 use crate::ngram::{GramView, ACCEL_K};
 
 #[derive(Clone, Debug)]
@@ -480,6 +480,331 @@ fn scan_one_term(
     }
 }
 
+
+/// If `ip` matches an indexed root path, its root index.
+fn resolve_root_index(base: &crate::index::IndexView<'_>, ip: &str) -> Option<usize> {
+    let want = ip.trim_end_matches('/');
+    let want: &str = if want.is_empty() { "/" } else { want };
+    for (ri, r) in base.roots.iter().enumerate() {
+        let rr = if r == "/" { "/" } else { r.trim_end_matches('/') };
+        if rr.eq_ignore_ascii_case(want) {
+            return Some(ri);
+        }
+    }
+    None
+}
+
+/// Scope of an `in:` query: a directory's DFS subtree range, or a root.
+#[derive(Clone, Copy)]
+struct InScope {
+    /// DFS range `[lo, hi)` for directory scopes.
+    lo: u32,
+    hi: u32,
+    /// For root scopes: match entries by their `root` field instead.
+    root: Option<u16>,
+}
+
+impl InScope {
+    #[inline]
+    fn contains(&self, base: &crate::index::IndexView<'_>, eid: u32) -> bool {
+        match self.root {
+            Some(r) => base.entries[eid as usize].root == r,
+            None => {
+                let o = base.ord[eid as usize];
+                o >= self.lo && o < self.hi
+            }
+        }
+    }
+}
+
+/// Scope membership for an overlay entry: walk its parent chain (which may
+/// include other overlay entries) until it reaches a base entry.
+fn overlay_in_scope(index: &LiveIndex<'_>, scope: &InScope, mut eid: u32) -> bool {
+    let base = index.base;
+    let bn = index.ov.base_n_entries;
+    loop {
+        if eid < bn {
+            return scope.contains(&base, eid);
+        }
+        let oe = match index.ov.entries.get((eid - bn) as usize) {
+            Some(e) => *e,
+            None => return true,
+        };
+        if oe.parent == NO_PARENT {
+            return true; // conservatively treat orphan overlay entries as in scope
+        }
+        eid = oe.parent;
+    }
+}
+
+fn in_scope_of(
+    base: &crate::index::IndexView<'_>,
+    dir: Option<u32>,
+    ip: &str,
+) -> Option<InScope> {
+    if base.ord.len() != base.entries.len() || base.sub_count.len() != base.entries.len() {
+        return None;
+    }
+    match dir {
+        Some(d) => {
+            let lo = base.ord[d as usize];
+            Some(InScope {
+                lo,
+                hi: lo.checked_add(base.sub_count[d as usize])?,
+                root: None,
+            })
+        }
+        None => Some(InScope {
+            lo: 0,
+            hi: 0,
+            root: Some(resolve_root_index(base, ip)? as u16),
+        }),
+    }
+}
+
+/// Collect live overlay entries inside `scope` (bounded; `None` when the
+/// overlay is too large and the caller should fall back to the walk).
+fn overlay_scope_pairs(
+    index: &LiveIndex<'_>,
+    scope: &InScope,
+    ext: Option<&[Vec<u8>]>,
+) -> Option<Vec<(u64, u32)>> {
+    let base = index.base;
+    let bn = index.ov.base_n_entries;
+    let mut out: Vec<(u64, u32)> = Vec::new();
+    for (li, _) in index.ov.entries.iter().enumerate() {
+        let eid = bn + li as u32;
+        let e = match index.entry(eid) {
+            Some(e) => e,
+            None => continue,
+        };
+        if !overlay_in_scope(index, scope, eid) {
+            continue;
+        }
+        let name = index.name_bytes(e.name);
+        if let Some(exts) = ext {
+            if !ext_matches(name, exts) {
+                continue;
+            }
+        }
+        if out.len() >= 4096 {
+            return None;
+        }
+        let score = 64u32.saturating_sub(name.len() as u32);
+        out.push((pack_key(score, name.len(), e.name), eid));
+    }
+    Some(out)
+}
+
+#[inline]
+fn pair_better(a: &(u64, u32), b: &(u64, u32)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// Merge base (already best-first) and overlay candidate pairs, emit `limit`
+/// hits.
+fn emit_in_hits(
+    index: &LiveIndex<'_>,
+    base_hits: &[(u64, u32)],
+    mut ov_hits: Vec<(u64, u32)>,
+    limit: usize,
+    res: &mut SearchResult,
+) {
+    ov_hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while res.hits.len() < limit && (i < base_hits.len() || j < ov_hits.len()) {
+        let take_base = match (base_hits.get(i), ov_hits.get(j)) {
+            (Some(b), Some(o)) => !pair_better(o, b),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let (k, eid) = if take_base {
+            i += 1;
+            base_hits[i - 1]
+        } else {
+            j += 1;
+            ov_hits[j - 1]
+        };
+        let e = match index.entry(eid) {
+            Some(e) => e,
+            None => continue,
+        };
+        let id = key_id(k);
+        res.hits.push(Hit {
+            path: index.path_of(eid),
+            name: index.name_str(id).to_string(),
+            kind: e.kind,
+            size: e.size,
+            mtime: e.mtime,
+            score: key_score(k),
+        });
+    }
+}
+
+/// Term-less `in:` browse (no kind/ext filter): O(1) exact total from the
+/// precomputed subtree sizes, hits from the length-sorted name table scanning
+/// until the page is filled (bounded; overlay entries are merged in).
+fn fast_in_browse(
+    index: &LiveIndex<'_>,
+    dir: Option<u32>,
+    ip: &str,
+    limit: usize,
+    t0: Instant,
+) -> Option<SearchResult> {
+    let base = index.base;
+    let scope = in_scope_of(&base, dir, ip)?;
+    // Small (or sparse) subtrees are cheaper to enumerate directly: scanning
+    // the global length order would mostly skip names outside the scope.
+    let scope_size: u64 = match dir {
+        Some(d) => base.sub_count[d as usize] as u64,
+        None => base
+            .base_children(NO_PARENT)
+            .iter()
+            .filter(|&&e| Some(base.entries[e as usize].root) == scope.root)
+            .map(|&e| base.sub_count[e as usize] as u64)
+            .sum(),
+    };
+    if scope_size <= 20_000 {
+        return None;
+    }
+    let ov_pairs = overlay_scope_pairs(index, &scope, None)?;
+
+    let mut total: i64 = match dir {
+        Some(d) => base.sub_count[d as usize] as i64,
+        None => {
+            let r = scope.root?;
+            let mut s = 0i64;
+            for &eid in base.base_children(NO_PARENT) {
+                if base.entries[eid as usize].root == r {
+                    s += base.sub_count[eid as usize] as i64;
+                }
+            }
+            s
+        }
+    };
+    if index.ov.deleted_base.iter().any(|&w| w != 0) {
+        for eid in index.ov.iter_deleted_base() {
+            if scope.contains(&base, eid) {
+                total -= 1;
+            }
+        }
+    }
+    total += ov_pairs.len() as i64;
+
+    let mut res = SearchResult::default();
+    const MAX_NAMES: usize = 60_000;
+    const MAX_ENTRIES: usize = 2_000_000;
+    let mut names_checked = 0usize;
+    let mut entries_checked = 0usize;
+    let mut base_hits: Vec<(u64, u32)> = Vec::with_capacity(limit);
+    'outer: for &nid in base.len_sorted {
+        if base_hits.len() >= limit {
+            break;
+        }
+        if names_checked >= MAX_NAMES || entries_checked >= MAX_ENTRIES {
+            return None;
+        }
+        names_checked += 1;
+        let name = base.name_bytes(nid);
+        let score = 64u32.saturating_sub(name.len() as u32);
+        let key = pack_key(score, name.len(), nid);
+        for &eid in base.entries_for_name(nid) {
+            entries_checked += 1;
+            if entries_checked >= MAX_ENTRIES {
+                return None;
+            }
+            if index.ov.is_deleted(eid) || !scope.contains(&base, eid) {
+                continue;
+            }
+            base_hits.push((key, eid));
+            if base_hits.len() >= limit {
+                break 'outer;
+            }
+        }
+    }
+    emit_in_hits(index, &base_hits, ov_pairs, limit, &mut res);
+    res.total = total.max(0) as u64;
+    res.names_scanned = names_checked as u64;
+    res.took_ns = t0.elapsed().as_nanos();
+    Some(res)
+}
+
+/// Term-less `in:` + `ext:`: candidates come from the extension postings,
+/// ordered by the same rank key; only entries inside the scope are counted /
+/// emitted (overlay entries matching the extension are merged in).
+fn fast_in_ext(
+    index: &LiveIndex<'_>,
+    dir: Option<u32>,
+    ip: &str,
+    q: &Query,
+    limit: usize,
+    t0: Instant,
+) -> Option<SearchResult> {
+    let base = index.base;
+    let scope = in_scope_of(&base, dir, ip)?;
+    let ov_pairs = overlay_scope_pairs(index, &scope, Some(&q.exts))?;
+    let mut ids: Vec<u32> = Vec::new();
+    let mut tmp: Vec<u32> = Vec::new();
+    for e in &q.exts {
+        if base.gram.ext_postings(e, &mut tmp) {
+            ids.extend_from_slice(&tmp);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    const MAX_ENTRIES: usize = 2_000_000;
+    let mut total: i64 = 0;
+    let mut entries_checked = 0usize;
+    let mut pairs: Vec<(u64, u32)> = Vec::new();
+    for &nid in &ids {
+        let name = base.name_bytes(nid);
+        let score = 64u32.saturating_sub(name.len() as u32);
+        let key = pack_key(score, name.len(), nid);
+        for &eid in base.entries_for_name(nid) {
+            entries_checked += 1;
+            if entries_checked >= MAX_ENTRIES {
+                return None;
+            }
+            if index.ov.is_deleted(eid) || !scope.contains(&base, eid) {
+                continue;
+            }
+            total += 1;
+            pairs.push((key, eid));
+        }
+    }
+    total += ov_pairs.len() as i64;
+    pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut res = SearchResult::default();
+    for &(k, eid) in pairs.iter().take(limit) {
+        let e = match index.entry(eid) {
+            Some(e) => e,
+            None => continue,
+        };
+        let id = key_id(k);
+        res.hits.push(Hit {
+            path: index.path_of(eid),
+            name: index.name_str(id).to_string(),
+            kind: e.kind,
+            size: e.size,
+            mtime: e.mtime,
+            score: key_score(k),
+        });
+    }
+    if res.hits.len() < limit && !ov_pairs.is_empty() {
+        // overlay entries can outrank the tail of the base page
+        let mut base_hits: Vec<(u64, u32)> = pairs.clone();
+        base_hits.truncate(limit);
+        let mut merged = SearchResult::default();
+        emit_in_hits(index, &base_hits, ov_pairs, limit, &mut merged);
+        res.hits = merged.hits;
+    }
+    res.total = total.max(0) as u64;
+    res.took_ns = t0.elapsed().as_nanos();
+    Some(res)
+}
+
 pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
     let t0 = Instant::now();
     let mut res = SearchResult::default();
@@ -487,11 +812,24 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
     // ---- fast path: `in:` browse (no free-text terms) ----------------------
     if q.terms.is_empty() {
         if let Some(ip) = q.in_path.as_deref() {
-            let roots: Vec<u32> = match resolve_in_dir(index, ip) {
+            let dir_opt = resolve_in_dir(index, ip);
+            let roots: Vec<u32> = match dir_opt {
                 Some(dir) => vec![dir],
                 None => resolve_root_children(index, ip),
             };
             if !roots.is_empty() {
+                // ME_NO_IN_FAST forces the reference streaming walk (used by
+                // the differential test of the in: fast paths).
+                let allow_fast = !std::env::var_os("ME_NO_IN_FAST").is_some();
+                if allow_fast && q.kind.is_none() {
+                    if q.exts.is_empty() {
+                        if let Some(r) = fast_in_browse(index, dir_opt, ip, limit, t0) {
+                            return r;
+                        }
+                    } else if let Some(r) = fast_in_ext(index, dir_opt, ip, q, limit, t0) {
+                        return r;
+                    }
+                }
                 // Streaming top-K over the subtree: `total` counts every live
                 // qualifying entry (requires walking them all), while only the
                 // best `limit` rank keys are kept in a bounded heap.
@@ -500,10 +838,13 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                     key: u64,
                     eid: u32,
                 }
+                // Natural order: a candidate is "greater" when it ranks better
+                // (higher key, and for equal keys the smaller eid).
                 impl Ord for Cand {
-                    // Max-heap ordered worst-first: smaller key, then larger eid.
                     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-                        o.key.cmp(&self.key).then_with(|| self.eid.cmp(&o.eid))
+                        self.key
+                            .cmp(&o.key)
+                            .then_with(|| o.eid.cmp(&self.eid))
                     }
                 }
                 impl PartialOrd for Cand {
@@ -511,7 +852,9 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                         Some(self.cmp(o))
                     }
                 }
-                let mut heap: std::collections::BinaryHeap<Cand> =
+                // Min-heap over the ranking: `Reverse` puts the worst survivor
+                // on top so a better candidate replaces it.
+                let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<Cand>> =
                     std::collections::BinaryHeap::with_capacity(limit + 1);
                 let mut total: u64 = 0;
                 let mut visited: u64 = 0;
@@ -549,18 +892,18 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                     let key = pack_key(score, name.len(), e.name);
                     let cand = Cand { key, eid };
                     if heap.len() < limit {
-                        heap.push(cand);
-                    } else if let Some(&worst) = heap.peek() {
+                        heap.push(std::cmp::Reverse(cand));
+                    } else if let Some(&std::cmp::Reverse(worst)) = heap.peek() {
                         if cand > worst {
                             heap.pop();
-                            heap.push(cand);
+                            heap.push(std::cmp::Reverse(cand));
                         }
                     }
                 }
                 res.names_scanned = visited;
                 res.total = total;
                 res.names_matched = total;
-                let mut v: Vec<Cand> = heap.into_vec();
+                let mut v: Vec<Cand> = heap.into_vec().into_iter().map(|r| r.0).collect();
                 v.sort_unstable_by(|a, b| b.key.cmp(&a.key).then_with(|| a.eid.cmp(&b.eid)));
                 for c in v {
                     let e = match index.entry(c.eid) {
@@ -1099,7 +1442,7 @@ fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<
         // Pinyin participates only in unfiltered single-term queries, matching
         // the legacy engine.
         let tl = t.text.len();
-        if tl <= 4 {
+        if tl <= 6 {
             if let Some(slot) = index.base.gram.slot_for_term(&t.text) {
                 if let Some(r) = try_kind_accel(index, &t.text, kind, limit, slot) {
                     return Some(r);
@@ -1297,7 +1640,7 @@ fn search_single_term(
     let mut lit_all: Option<Vec<u32>> = None;
 
     // ---- literal matches in the base index -------------------------------
-    let slot0 = if tl <= 4 { gram.slot_for_term(term) } else { None };
+    let slot0 = if tl <= 6 { gram.slot_for_term(term) } else { None };
     // Kind-filtered queries reaching this point use the posting path, which
     // must be complete for exact per-kind totals (no accel shortcut here).
     let lit_slot = if kind_only.is_none() { slot0 } else { None };
