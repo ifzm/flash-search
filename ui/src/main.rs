@@ -960,6 +960,32 @@ impl MeUi {
     }
 }
 
+fn restart_app() {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    // If we live in a .app bundle (Contents/MacOS/me-ui), reopen the bundle so
+    // LaunchServices restores the LSUIElement app identity.
+    let bundle = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().map(|e| e == "app").unwrap_or(false))
+        .map(|p| p.to_path_buf());
+    let script = match bundle {
+        Some(b) => format!("sleep 0.7; /usr/bin/open \"{}\"", b.display()),
+        None => format!("sleep 0.7; \"{}\" &", exe.display()),
+    };
+    let _ = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn tray_icon() -> cpui::Bitmap {
     // 128x128 supersampled template (black + alpha only): the menu bar scales
     // it down to 16-18pt with area averaging, keeping the vector edges crisp.
@@ -999,7 +1025,8 @@ impl App for MeUi {
                             .item(TrayItem::new("settings", "设置…"))
                             .item(TrayItem::new("rebuild", "重建索引"))
                             .separator()
-                            .item(TrayItem::new("quit", "退出界面")),
+                            .item(TrayItem::new("restart", "重启应用"))
+                            .item(TrayItem::new("quit", "退出应用")),
                     );
                     self.tray = Some(tray);
                 }
@@ -1042,7 +1069,15 @@ impl App for MeUi {
                         let _ = http_get(&ep, "/rebuild");
                     }
                 }
-                TrayEvent::Menu(id) if id == "quit" => app.quit(),
+                TrayEvent::Menu(id) if id == "restart" => {
+                    restart_app();
+                    self.instance = None;
+                    app.quit();
+                }
+                TrayEvent::Menu(id) if id == "quit" => {
+                    self.instance = None;
+                    app.quit();
+                }
                 _ => {}
             }
         }
