@@ -50,6 +50,10 @@ const SHADOW_M: f32 = 32.0;
 const H_COMPACT: f32 = 95.0;
 const H_EXPANDED: f32 = 523.0;
 const H_EMPTY: f32 = 211.0;
+const SET_W: f32 = 600.0;
+const SET_H: f32 = 372.0;
+const WIN_W_WIDE: f32 = SET_W + 2.0 * SHADOW_M;
+const H_SETTINGS: f32 = SET_H + 2.0 * SHADOW_M;
 const ROW_H: f32 = 54.0;
 const LIST_H: f32 = 404.0;
 const DEFAULT_LIMIT: usize = 200;
@@ -333,6 +337,17 @@ struct SearchResp {
     res: Result<(Vec<Hit>, u64, f64), String>,
 }
 
+fn settings_options() -> Options {
+    Options::new("mac-everything 设置")
+        .app_id("com.maceverything.ui")
+        .size(WIN_W_WIDE, H_SETTINGS)
+        .decorations(false)
+        .transparent(true)
+        .resizable(false)
+        .centered()
+        .focused(true)
+}
+
 struct MeUi {
     shortcuts: GlobalShortcuts,
     tray: Option<Tray>,
@@ -347,6 +362,7 @@ struct MeUi {
     limit: usize,
     shortcut_key: String,
     settings_msg: String,
+    settings_section: usize,
     instance: Option<SingleInstance>,
     shortcut_label: String,
     query: String,
@@ -394,6 +410,7 @@ impl MeUi {
             limit: DEFAULT_LIMIT,
             shortcut_key: String::new(),
             settings_msg: String::new(),
+            settings_section: 0,
             instance: None,
             shortcut_label: String::new(),
             query: String::new(),
@@ -571,50 +588,214 @@ impl MeUi {
     }
     fn settings_ui(&mut self, ui: &mut Ui<'_>) {
         let p = Palette::for_ui(ui);
+        let mut section = self.settings_section;
         let cur_key = self.shortcut_key.clone();
         let cur_limit = self.limit;
         let msg = self.settings_msg.clone();
         let mut new_key: Option<&'static str> = None;
         let mut new_limit: Option<usize> = None;
-        let mut close = false;
         let mut show_disk = self.show_disk;
         let mut show_mem = self.show_mem;
         let mut show_dock = self.show_dock;
-        ui.column().w_fill().h_fill().bg(p.panel).p(22.0).gap(14.0).children(|ui| {
-            ui.text("设置").text_color(p.text).text_size(17.0).font_semibold();
-            ui.text("全局快捷键").text_color(p.muted).text_size(12.0);
-            ui.row().gap(8.0).children(|ui| {
-                for (key, label) in [("ctrl-alt-space", "⌃⌥ Space"), ("alt-shift-space", "⌥⇧ Space"), ("cmd-shift-space", "⌘⇧ Space")] {
-                    let btn = ui.button(label);
-                    let btn = if cur_key == key { btn.primary() } else { btn.outline() };
-                    if btn.clicked() { new_key = Some(key); }
-                }
-            });
-            ui.text("搜索结果上限").text_color(p.muted).text_size(12.0);
-            ui.row().gap(8.0).children(|ui| {
-                for n in [100usize, 200, 500] {
-                    let btn = ui.button(format!("{n} 条"));
-                    let btn = if cur_limit == n { btn.primary() } else { btn.outline() };
-                    if btn.clicked() { new_limit = Some(n); }
-                }
-            });
-            ui.text("状态栏显示").text_color(p.muted).text_size(12.0);
-            ui.row().gap(18.0).children(|ui| {
-                ui.checkbox(&mut show_disk, "磁盘占用");
-                ui.checkbox(&mut show_mem, "内存占用");
-            });
-            ui.text("入口").text_color(p.muted).text_size(12.0);
-            ui.row().gap(18.0).children(|ui| {
-                ui.checkbox(&mut show_dock, "在 Dock 显示图标（菜单栏拥挤时备用入口）");
-            });
-            if !msg.is_empty() { ui.text(msg).text_color(p.accent).text_size(12.0).truncate(); }
-            ui.spacer();
-            ui.text("修改立即生效并写入 ui-config.json；失焦或点击条目后自动隐藏面板。")
-                .text_color(p.faint).text_size(11.0).truncate();
-            ui.row().w_fill().justify_end().children(|ui| {
-                if ui.button("完成").primary().clicked() { close = true; }
-            });
+        let mut close = false;
+        let shadow_col = Color::hex(0x000000).alpha(if p.app_dark { 0.55 } else { 0.22 });
+        ui.column().w_fill().h_fill().p(SHADOW_M).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h_fill()
+                .bg(p.panel)
+                .rounded(14.0)
+                .border(1.0, p.border)
+                .shadow(24.0, 8.0, shadow_col)
+                .children(|ui| {
+                    // ---- sidebar ----
+                    ui.column()
+                        .w(164.0)
+                        .h_fill()
+                        .p(14.0)
+                        .gap(4.0)
+                        .children(|ui| {
+                            ui.row().px(6.0).pb(8.0).gap(6.0).items_center().children(|ui| {
+                                ui.text("设置").text_color(p.text).text_size(14.0).font_semibold();
+                            });
+                            for (idx, label) in [(0usize, "快捷键"), (1, "搜索结果"), (2, "状态栏"), (3, "入口")] {
+                                let active = section == idx;
+                                let (_, nav) = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(30.0)
+                                    .px(8.0)
+                                    .items_center()
+                                    .rounded(6.0)
+                                    .bg(if active { p.accent_soft } else { p.panel })
+                                    .hover(|s| s.bg(if active { p.accent_soft } else { p.row_hover }))
+                                    .children_with_response(|ui| {
+                                        ui.text(label)
+                                            .text_color(if active { p.accent } else { p.muted })
+                                            .text_size(12.5)
+                                            .font_medium();
+                                    });
+                                if nav.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if nav.clicked() {
+                                    section = idx;
+                                }
+                            }
+                        });
+                    ui.column().w(0.5).h_fill().bg(p.border);
+                    // ---- content ----
+                    ui.column()
+                        .w_fill()
+                        .h_fill()
+                        .p(20.0)
+                        .gap(10.0)
+                        .children(|ui| {
+                            let title = ["快捷键", "搜索结果", "状态栏", "入口"][section.min(3)];
+                            ui.text(title).text_color(p.text).text_size(14.0).font_semibold();
+                            match section {
+                                0 => {
+                                    ui.text("全局呼出").text_color(p.muted).text_size(12.0);
+                                    ui.column().gap(6.0).children(|ui| {
+                                        for (key, label) in [("ctrl-alt-space", "⌃⌥ Space"), ("alt-shift-space", "⌥⇧ Space"), ("cmd-shift-space", "⌘⇧ Space")] {
+                                            let active = cur_key == key;
+                                            let (_, opt) = ui
+                                                .row()
+                                                .w_fill()
+                                                .h(32.0)
+                                                .px(10.0)
+                                                .gap(8.0)
+                                                .items_center()
+                                                .rounded(7.0)
+                                                .bg(if active { p.accent_soft } else { p.panel })
+                                                .border(1.0, if active { p.row_sel_border } else { p.border })
+                                                .hover(|s| s.bg(if active { p.accent_soft } else { p.row_hover }))
+                                                .children_with_response(|ui| {
+                                                    ui.text(if active { "●" } else { "○" })
+                                                        .text_color(if active { p.accent } else { p.faint })
+                                                        .text_size(9.0);
+                                                    ui.text(label)
+                                                        .text_color(if active { p.text } else { p.muted })
+                                                        .text_size(12.5);
+                                                });
+                                            if opt.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                            if opt.clicked() { new_key = Some(key); }
+                                        }
+                                    });
+                                }
+                                1 => {
+                                    ui.text("每次返回的最大条目数").text_color(p.muted).text_size(12.0);
+                                    ui.row().gap(8.0).children(|ui| {
+                                        for n in [100usize, 200, 500] {
+                                            let active = cur_limit == n;
+                                            let (_, opt) = ui
+                                                .row()
+                                                .h(30.0)
+                                                .px(14.0)
+                                                .items_center()
+                                                .rounded(7.0)
+                                                .bg(if active { p.accent_soft } else { p.panel })
+                                                .border(1.0, if active { p.row_sel_border } else { p.border })
+                                                .hover(|s| s.bg(if active { p.accent_soft } else { p.row_hover }))
+                                                .children_with_response(|ui| {
+                                                    ui.text(format!("{n} 条"))
+                                                        .text_color(if active { p.accent } else { p.muted })
+                                                        .text_size(12.5)
+                                                        .font_medium();
+                                                });
+                                            if opt.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                            if opt.clicked() { new_limit = Some(n); }
+                                        }
+                                    });
+                                }
+                                2 => {
+                                    ui.text("状态条显示项").text_color(p.muted).text_size(12.0);
+                                    for (label, val) in [("磁盘占用", &mut show_disk), ("内存占用", &mut show_mem)] {
+                                        let on = *val;
+                                        let (_, row) = ui
+                                            .row()
+                                            .w_fill()
+                                            .h(30.0)
+                                            .px(4.0)
+                                            .gap(8.0)
+                                            .items_center()
+                                            .rounded(6.0)
+                                            .hover(|s| s.bg(p.row_hover))
+                                            .children_with_response(|ui| {
+                                                ui.row()
+                                                    .w(16.0)
+                                                    .h(16.0)
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(4.0)
+                                                    .bg(if on { p.accent } else { p.panel })
+                                                    .border(1.0, if on { p.accent } else { p.border })
+                                                    .children(|ui| {
+                                                        if on {
+                                                            ui.text("✓").text_color(Color::hex(0x0b1118)).text_size(10.5).font_bold();
+                                                        }
+                                                    });
+                                                ui.text(label).text_color(p.text).text_size(12.5);
+                                            });
+                                        if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                        if row.clicked() { *val = !on; }
+                                    }
+                                }
+                                _ => {
+                                    ui.text("额外入口").text_color(p.muted).text_size(12.0);
+                                    let on = show_dock;
+                                    let (_, row) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(30.0)
+                                        .px(4.0)
+                                        .gap(8.0)
+                                        .items_center()
+                                        .rounded(6.0)
+                                        .hover(|s| s.bg(p.row_hover))
+                                        .children_with_response(|ui| {
+                                            ui.row()
+                                                .w(16.0)
+                                                .h(16.0)
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(4.0)
+                                                .bg(if on { p.accent } else { p.panel })
+                                                .border(1.0, if on { p.accent } else { p.border })
+                                                .children(|ui| {
+                                                    if on {
+                                                        ui.text("✓").text_color(Color::hex(0x0b1118)).text_size(10.5).font_bold();
+                                                    }
+                                                });
+                                            ui.text("在 Dock 显示图标").text_color(p.text).text_size(12.5);
+                                        });
+                                    if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                    if row.clicked() { show_dock = !on; }
+                                }
+                            }
+                            if !msg.is_empty() {
+                                ui.text(msg).text_color(p.accent).text_size(11.0).truncate();
+                            }
+                            ui.spacer();
+                            ui.row().w_fill().justify_end().children(|ui| {
+                                let (_, done) = ui
+                                    .row()
+                                    .h(28.0)
+                                    .px(14.0)
+                                    .items_center()
+                                    .rounded(7.0)
+                                    .bg(p.accent)
+                                    .hover(|s| s.opacity(0.92))
+                                    .children_with_response(|ui| {
+                                        ui.text("完成").text_color(Color::hex(0x0b1118)).text_size(12.0).font_semibold();
+                                    });
+                                if done.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                if done.clicked() { close = true; }
+                            });
+                        });
+                });
         });
+        if section != self.settings_section { self.settings_section = section; }
         if let Some(k) = new_key { self.change_shortcut(k); }
         if let Some(n) = new_limit { self.limit = n; self.settings_msg = format!("结果上限已设为 {n} 条"); self.save_config(); }
         if show_disk != self.show_disk || show_mem != self.show_mem {
@@ -628,6 +809,7 @@ impl MeUi {
         }
         if close { ui.close_window(); }
     }
+
     fn do_open(&mut self, idx: usize, reveal: bool) {
         if let Some(h) = self.results.get(idx) {
             open_path(&h.path, reveal);
@@ -738,14 +920,7 @@ impl App for MeUi {
                     self.focus_input = true;
                 }
                 TrayEvent::Menu(id) if id == "settings" => {
-                    app.open_window(
-                        Window::named("settings"),
-                        Options::new("mac-everything 设置")
-                            .app_id("com.maceverything.ui")
-                            .size(460.0, 420.0)
-                            .resizable(false)
-                            .centered(),
-                    );
+                    app.open_window(Window::named("settings"), settings_options());
                 }
                 TrayEvent::Menu(id) if id == "rebuild" => {
                     if let Some(ep) = read_endpoint() {
@@ -939,14 +1114,7 @@ impl App for MeUi {
                             });
                         if gear.clicked() {
                             ui.set_cursor(CursorIcon::Pointer);
-                            ui.open_window(
-                                Window::named("settings"),
-                                Options::new("mac-everything 设置")
-                                    .app_id("com.maceverything.ui")
-                                    .size(460.0, 420.0)
-                                    .resizable(false)
-                                    .centered(),
-                            );
+                            ui.open_window(Window::named("settings"), settings_options());
                         }
                     });
 
