@@ -413,7 +413,7 @@ impl MeUi {
             menu_action: None,
             show_disk: true,
             show_mem: true,
-            show_dock: false,
+            show_dock: true,
             dock_applied: None,
             seq: 0,
             pending_seq: None,
@@ -1283,7 +1283,7 @@ fn main() -> Result<(), cpui::Error> {
         .unwrap_or(DEFAULT_LIMIT);
     let show_disk = cfg.as_ref().and_then(|v| v.get("show_disk").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_mem = cfg.as_ref().and_then(|v| v.get("show_mem").and_then(|x| x.as_bool())).unwrap_or(true);
-    let show_dock = cfg.as_ref().and_then(|v| v.get("show_dock").and_then(|x| x.as_bool())).unwrap_or(false);
+    let show_dock = cfg.as_ref().and_then(|v| v.get("show_dock").and_then(|x| x.as_bool())).unwrap_or(true);
     let mut candidates: Vec<String> = Vec::new();
     if let Some(p) = preferred {
         candidates.push(p);
