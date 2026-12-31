@@ -354,6 +354,7 @@ fn settings_options() -> Options {
 struct SettingsSnapshot {
     shortcut_key: String,
     placeholder: String,
+    show_index: bool,
     limit: usize,
     show_disk: bool,
     show_mem: bool,
@@ -394,6 +395,7 @@ struct MeUi {
     scroll_to: Option<usize>,
     focus_input: bool,
     menu_action: Option<(usize, u8)>,
+    show_index: bool,
     show_disk: bool,
     show_mem: bool,
     show_dock: bool,
@@ -444,6 +446,7 @@ impl MeUi {
             scroll_to: None,
             focus_input: false,
             menu_action: None,
+            show_index: true,
             show_disk: true,
             show_mem: true,
             show_dock: true,
@@ -582,7 +585,7 @@ impl MeUi {
     }
 
     fn save_config(&self) {
-        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_disk": self.show_disk, "show_mem": self.show_mem, "show_dock": self.show_dock, "placeholder": self.placeholder});
+        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_index": self.show_index, "show_disk": self.show_disk, "show_mem": self.show_mem, "show_dock": self.show_dock, "placeholder": self.placeholder});
         let _ = std::fs::write(data_dir().join("ui-config.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
     }
     fn change_shortcut(&mut self, key: &str) {
@@ -603,11 +606,15 @@ impl MeUi {
         }
     }
     fn settings_ui(&mut self, ui: &mut Ui<'_>) {
+        if self.last_poll.elapsed() >= Duration::from_millis(1000) {
+            self.poll_stats();
+        }
         if self.settings_orig.is_none() {
             self.settings_orig = Some(SettingsSnapshot {
                 shortcut_key: self.shortcut_key.clone(),
                 placeholder: self.placeholder.clone(),
                 limit: self.limit,
+                show_index: self.show_index,
                 show_disk: self.show_disk,
                 show_mem: self.show_mem,
                 show_dock: self.show_dock,
@@ -621,6 +628,7 @@ impl MeUi {
         let msg = self.settings_msg.clone();
         let mut new_key: Option<&'static str> = None;
         let mut new_limit: Option<usize> = None;
+        let mut show_index = self.show_index;
         let mut show_disk = self.show_disk;
         let mut show_mem = self.show_mem;
         let mut show_dock = self.show_dock;
@@ -749,7 +757,14 @@ impl MeUi {
                                 }
                                 2 => {
                                     ui.text("状态条显示项").text_color(p.muted).text_size(12.0);
-                                    for (label, val) in [("磁盘占用", &mut show_disk), ("内存占用", &mut show_mem)] {
+                                    let idx_txt = format!("{} 条", fmt_int(self.stats.entries));
+                                    let disk_txt = format!("{:.1} MB", self.stats.disk_mb);
+                                    let mem_txt = format!("{:.1} MB", self.stats.mem_mb);
+                                    for (label, val, actual) in [
+                                        ("索引数", &mut show_index, idx_txt),
+                                        ("磁盘占用", &mut show_disk, disk_txt),
+                                        ("内存占用", &mut show_mem, mem_txt),
+                                    ] {
                                         let on = *val;
                                         let (_, row) = ui
                                             .row()
@@ -775,6 +790,12 @@ impl MeUi {
                                                         }
                                                     });
                                                 ui.text(label).text_color(p.text).text_size(12.5);
+                                                ui.spacer();
+                                                ui.text(actual)
+                                                    .text_color(p.faint)
+                                                    .text_size(11.5)
+                                                    .mono()
+                                                    .truncate();
                                             });
                                         if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
                                         if row.clicked() { *val = !on; }
@@ -863,6 +884,7 @@ impl MeUi {
                 }
                 self.limit = orig.limit;
                 self.placeholder = orig.placeholder;
+                self.show_index = orig.show_index;
                 self.show_disk = orig.show_disk;
                 self.show_mem = orig.show_mem;
                 if self.show_dock != orig.show_dock {
@@ -881,7 +903,8 @@ impl MeUi {
             self.placeholder = placeholder_text;
             self.save_config();
         }
-        if show_disk != self.show_disk || show_mem != self.show_mem {
+        if show_index != self.show_index || show_disk != self.show_disk || show_mem != self.show_mem {
+            self.show_index = show_index;
             self.show_disk = show_disk;
             self.show_mem = show_mem;
             self.save_config();
@@ -1433,7 +1456,9 @@ impl App for MeUi {
                                     ui.text(v).text_color(p.text).text_size(11.0).mono();
                                 });
                             };
-                            stat(ui, "索引", format!("{} 条", fmt_int(st.entries)));
+                            if self.show_index {
+                                stat(ui, "索引", format!("{} 条", fmt_int(st.entries)));
+                            }
                             if self.show_disk {
                                 stat(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
                             }
@@ -1531,6 +1556,7 @@ fn main() -> Result<(), cpui::Error> {
         .and_then(|v| v.get("limit").and_then(|x| x.as_u64()))
         .map(|n| (n as usize).clamp(50, 1000))
         .unwrap_or(DEFAULT_LIMIT);
+    let show_index = cfg.as_ref().and_then(|v| v.get("show_index").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_disk = cfg.as_ref().and_then(|v| v.get("show_disk").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_mem = cfg.as_ref().and_then(|v| v.get("show_mem").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_dock = cfg.as_ref().and_then(|v| v.get("show_dock").and_then(|x| x.as_bool())).unwrap_or(true);
@@ -1583,6 +1609,7 @@ fn main() -> Result<(), cpui::Error> {
     app.shortcut_key = registered.unwrap_or_else(|| "ctrl-alt-space".into());
     app.shortcut_label = if label.is_empty() { shortcut_label(&app.shortcut_key) } else { label };
     app.limit = limit;
+    app.show_index = show_index;
     app.show_disk = show_disk;
     app.show_mem = show_mem;
     app.show_dock = show_dock;
