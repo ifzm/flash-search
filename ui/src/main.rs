@@ -777,13 +777,13 @@ impl App for MeUi {
                                 }
                                 if let Some(act) = ui.context_menu(&row).children(|ui| {
                                     let mut a = 0u8;
-                                    if ui.menu_item("打开").clicked() {
+                                    if ui.menu_item("打开").icon(IconName::ExternalLink).clicked() {
                                         a = 1;
                                     }
-                                    if ui.menu_item("在 Finder 中显示").clicked() {
+                                    if ui.menu_item("在 Finder 中显示").icon(IconName::FolderOpen).clicked() {
                                         a = 2;
                                     }
-                                    if ui.menu_item("复制路径").clicked() {
+                                    if ui.menu_item("复制路径").icon(IconName::Copy).clicked() {
                                         a = 3;
                                     }
                                     if a != 0 {
