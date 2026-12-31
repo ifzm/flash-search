@@ -979,7 +979,6 @@ fn main() -> Result<(), cpui::Error> {
         .resizable(false)
         .decorations(false)
         .transparent(true)
-        .always_on_top(true)
         .skip_taskbar(true)
         .focused(true)
         .visible(true);
