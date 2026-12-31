@@ -12,10 +12,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const WIN_W: f32 = 780.0;
+const LIST_PAD: f32 = 12.0;
+const EMPTY_H: f32 = 116.0;
 /// Transparent margin around the panel so its outer shadow can render.
 const SHADOW_M: f32 = 32.0;
 const H_COMPACT: f32 = 95.0;
-const H_EXPANDED: f32 = 515.0;
+const H_EXPANDED: f32 = 523.0;
+const H_EMPTY: f32 = 211.0;
 const ROW_H: f32 = 54.0;
 const LIST_H: f32 = 404.0;
 const LIMIT: usize = 200;
@@ -257,7 +260,11 @@ struct MeUi {
     shortcuts: GlobalShortcuts,
     tray: Option<Tray>,
     tray_tried: bool,
+    woke: bool,
     positioned: bool,
+    logo: Option<cpui::Bitmap>,
+    had_focus: bool,
+    hide_after_open: bool,
     shortcut_label: String,
     query: String,
     searched: String,
@@ -280,7 +287,11 @@ impl MeUi {
             shortcuts,
             tray: None,
             tray_tried: false,
+            woke: false,
             positioned: false,
+            logo: cpui::Bitmap::from_png(include_bytes!("logo-128.png")).ok(),
+            had_focus: false,
+            hide_after_open: false,
             shortcut_label: String::new(),
             query: String::new(),
             searched: String::new(),
@@ -371,7 +382,18 @@ impl MeUi {
     fn do_open(&mut self, idx: usize, reveal: bool) {
         if let Some(h) = self.results.get(idx) {
             open_path(&h.path, reveal);
+            self.hide_after_open = true;
         }
+    }
+
+    fn clear_state(&mut self) {
+        self.query.clear();
+        self.searched.clear();
+        self.results.clear();
+        self.total = 0;
+        self.selected = 0;
+        self.last_ms = None;
+        self.scroll_to = None;
     }
 
     fn run_menu_action(&mut self) {
@@ -433,6 +455,24 @@ fn tray_icon() -> cpui::Bitmap {
 impl App for MeUi {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.shortcuts.wake_with(app.waker());
+        if !self.tray_tried {
+            self.tray_tried = true;
+            match Tray::new("com.maceverything.ui", &tray_icon()) {
+                Ok(tray) => {
+                    tray.wake_with(app.waker());
+                    tray.set_tooltip("mac-everything");
+                    tray.set_menu(
+                        &TrayMenu::new()
+                            .item(TrayItem::new("open", "打开搜索"))
+                            .item(TrayItem::new("rebuild", "重建索引"))
+                            .separator()
+                            .item(TrayItem::new("quit", "退出界面")),
+                    );
+                    self.tray = Some(tray);
+                }
+                Err(e) => eprintln!("[me-ui] tray unavailable: {e}"),
+            }
+        }
         let evs: Vec<ScEvent> = self.shortcuts.events().collect();
         for ev in evs {
             if let ScEvent::Pressed(_) = ev {
@@ -477,28 +517,33 @@ impl App for MeUi {
                 ui.set_window_position(x, y);
             }
         }
-        if !self.tray_tried {
-            self.tray_tried = true;
+        if !self.woke {
+            self.woke = true;
             self.shortcuts.wake_with(ui.waker());
-            if let Ok(tray) = Tray::new("com.maceverything.ui", &tray_icon()) {
-                tray.wake_with(ui.waker());
-                tray.set_tooltip("mac-everything");
-                tray.set_menu(
-                    &TrayMenu::new()
-                        .item(TrayItem::new("open", "打开搜索"))
-                        .item(TrayItem::new("rebuild", "重建索引"))
-                        .separator()
-                        .item(TrayItem::new("quit", "退出界面")),
-                );
-                self.tray = Some(tray);
-            }
+            // Nudge the event loop once so App::update runs and sets up the tray.
+            ui.waker().wake();
+        }
+        let focused = ui.window_focused();
+        if self.had_focus && !focused {
+            self.clear_state();
+            self.hide_after_open = false;
+            ui.hide_window();
+            self.had_focus = false;
+        } else {
+            self.had_focus = focused;
         }
         if self.last_poll.elapsed() >= Duration::from_millis(1000) {
             self.poll_stats();
         }
         // Empty query -> compact window; non-empty -> results area expands.
         let expanded = !self.query.trim().is_empty();
-        let want_h = if expanded { H_EXPANDED } else { H_COMPACT };
+        let want_h = if !expanded {
+            H_COMPACT
+        } else if self.results.is_empty() {
+            H_EMPTY
+        } else {
+            H_EXPANDED
+        };
         if (want_h - self.win_h).abs() > 0.5 {
             ui.set_window_size(WIN_W + 2.0 * SHADOW_M, want_h + 2.0 * SHADOW_M);
             self.win_h = want_h;
@@ -522,7 +567,11 @@ impl App for MeUi {
                     .gap(10.0)
                     .items_center()
                     .children(|ui| {
-                        let _ = ui.icon(IconName::Search).text_color(p.accent);
+                        if let Some(logo) = self.logo.as_ref() {
+                            ui.image(logo).w(30.0).h(30.0);
+                        } else {
+                            let _ = ui.icon(IconName::Search).text_color(p.accent).size(24.0);
+                        }
                         let input = ui
                             .text_input(&mut self.query)
                             .placeholder("搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config")
@@ -564,7 +613,7 @@ impl App for MeUi {
                     if self.results.is_empty() {
                         ui.column()
                             .w_fill()
-                            .h(LIST_H)
+                            .h(EMPTY_H)
                             .items_center()
                             .justify_center()
                             .gap(6.0)
@@ -581,12 +630,13 @@ impl App for MeUi {
                         let mut hovered: Option<usize> = None;
                         let mut menu_action: Option<(usize, u8)> = None;
                         let mut list_resp_opt = None;
-                        ui.column().w_fill().h(LIST_H + 16.0).p(8.0).children(|ui| {
+                        ui.column().w_fill().h(LIST_H + 2.0 * LIST_PAD).p(LIST_PAD).children(|ui| {
                         let list_resp = ui
                             .list(results.len())
                             .row_height(ROW_H)
                             .h(LIST_H)
                             .fill()
+                            .scrollbar_gutter()
                             .scroll_smooth()
                             .show(|ui, i| {
                                 let it = &results[i];
@@ -773,7 +823,16 @@ impl App for MeUi {
         }
         // ---------- keyboard ----------
         if ui.key_pressed(Key::Escape) {
+            self.clear_state();
+            self.hide_after_open = false;
             ui.hide_window();
+            self.had_focus = false;
+        }
+        if self.hide_after_open {
+            self.hide_after_open = false;
+            self.clear_state();
+            ui.hide_window();
+            self.had_focus = false;
         }
         if !self.results.is_empty() {
             if ui.key_pressed(Key::Down) {
@@ -837,7 +896,12 @@ fn main() -> Result<(), cpui::Error> {
         }
     }
     let label = registered.as_deref().map(shortcut_label).unwrap_or_default();
+    let mut dark_theme = cpui::Theme::dark();
+    dark_theme.muted_foreground = Color::hex(0x636b78);
+    let mut light_theme = cpui::Theme::light();
+    light_theme.muted_foreground = Color::hex(0x9aa1ad);
     let options = Options::new("mac-everything")
+        .themes(light_theme, dark_theme)
         .app_id("com.maceverything.ui")
         .size(WIN_W + 2.0 * SHADOW_M, H_COMPACT + 2.0 * SHADOW_M)
         .resizable(false)
