@@ -57,6 +57,7 @@ const H_SETTINGS: f32 = SET_H + 2.0 * SHADOW_M;
 const ROW_H: f32 = 54.0;
 const LIST_H: f32 = 404.0;
 const DEFAULT_LIMIT: usize = 200;
+const DEFAULT_PLACEHOLDER: &str = "搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config";
 
 fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("ME_DATA_DIR") {
@@ -346,11 +347,13 @@ fn settings_options() -> Options {
         .resizable(false)
         .centered()
         .focused(true)
+        .visible(true)
 }
 
 #[derive(Clone)]
 struct SettingsSnapshot {
     shortcut_key: String,
+    placeholder: String,
     limit: usize,
     show_disk: bool,
     show_mem: bool,
@@ -370,6 +373,7 @@ struct MeUi {
     terms: Vec<String>,
     limit: usize,
     shortcut_key: String,
+    placeholder: String,
     settings_msg: String,
     settings_section: usize,
     settings_orig: Option<SettingsSnapshot>,
@@ -419,6 +423,7 @@ impl MeUi {
             terms: Vec::new(),
             limit: DEFAULT_LIMIT,
             shortcut_key: String::new(),
+            placeholder: DEFAULT_PLACEHOLDER.to_string(),
             settings_msg: String::new(),
             settings_section: 0,
             settings_orig: None,
@@ -577,7 +582,7 @@ impl MeUi {
     }
 
     fn save_config(&self) {
-        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_disk": self.show_disk, "show_mem": self.show_mem, "show_dock": self.show_dock});
+        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_disk": self.show_disk, "show_mem": self.show_mem, "show_dock": self.show_dock, "placeholder": self.placeholder});
         let _ = std::fs::write(data_dir().join("ui-config.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
     }
     fn change_shortcut(&mut self, key: &str) {
@@ -601,6 +606,7 @@ impl MeUi {
         if self.settings_orig.is_none() {
             self.settings_orig = Some(SettingsSnapshot {
                 shortcut_key: self.shortcut_key.clone(),
+                placeholder: self.placeholder.clone(),
                 limit: self.limit,
                 show_disk: self.show_disk,
                 show_mem: self.show_mem,
@@ -611,6 +617,7 @@ impl MeUi {
         let mut section = self.settings_section;
         let cur_key = self.shortcut_key.clone();
         let cur_limit = self.limit;
+        let mut placeholder_text = self.placeholder.clone();
         let msg = self.settings_msg.clone();
         let mut new_key: Option<&'static str> = None;
         let mut new_limit: Option<usize> = None;
@@ -639,7 +646,7 @@ impl MeUi {
                             ui.row().px(6.0).pb(8.0).gap(6.0).items_center().children(|ui| {
                                 ui.text("设置").text_color(p.text).text_size(14.0).font_semibold();
                             });
-                            for (idx, label) in [(0usize, "快捷键"), (1, "搜索结果"), (2, "状态栏"), (3, "入口")] {
+                            for (idx, label, icon) in [(0usize, "快捷键", IconName::Keyboard), (1, "搜索结果", IconName::Search), (2, "状态栏", IconName::PanelBottom), (3, "入口", IconName::Compass)] {
                                 let active = section == idx;
                                 let (_, nav) = ui
                                     .row()
@@ -651,10 +658,15 @@ impl MeUi {
                                     .bg(if active { p.accent_soft } else { p.panel })
                                     .hover(|s| s.bg(if active { p.accent_soft } else { p.row_hover }))
                                     .children_with_response(|ui| {
-                                        ui.text(label)
-                                            .text_color(if active { p.accent } else { p.muted })
-                                            .text_size(12.5)
-                                            .font_medium();
+                                        ui.row().gap(7.0).items_center().children(|ui| {
+                                            ui.icon(icon)
+                                                .size(14.0)
+                                                .text_color(if active { p.accent } else { p.muted });
+                                            ui.text(label)
+                                                .text_color(if active { p.accent } else { p.muted })
+                                                .text_size(12.5)
+                                                .font_medium();
+                                        });
                                     });
                                 if nav.hovered() {
                                     ui.set_cursor(CursorIcon::Pointer);
@@ -728,6 +740,11 @@ impl MeUi {
                                             if opt.clicked() { new_limit = Some(n); }
                                         }
                                     });
+                                    ui.text("输入框提示文案").text_color(p.muted).text_size(12.0);
+                                    ui.text_input(&mut placeholder_text)
+                                        .placeholder(DEFAULT_PLACEHOLDER)
+                                        .w_fill()
+                                        .small();
                                 }
                                 2 => {
                                     ui.text("状态条显示项").text_color(p.muted).text_size(12.0);
@@ -844,6 +861,7 @@ impl MeUi {
                     }
                 }
                 self.limit = orig.limit;
+                self.placeholder = orig.placeholder;
                 self.show_disk = orig.show_disk;
                 self.show_mem = orig.show_mem;
                 if self.show_dock != orig.show_dock {
@@ -858,6 +876,10 @@ impl MeUi {
         }
         if let Some(k) = new_key { self.change_shortcut(k); }
         if let Some(n) = new_limit { self.limit = n; self.settings_msg = format!("结果上限已设为 {n} 条"); self.save_config(); }
+        if placeholder_text != self.placeholder {
+            self.placeholder = placeholder_text;
+            self.save_config();
+        }
         if show_disk != self.show_disk || show_mem != self.show_mem {
             self.show_disk = show_disk;
             self.show_mem = show_mem;
@@ -983,7 +1005,13 @@ impl App for MeUi {
                     self.focus_input = true;
                 }
                 TrayEvent::Menu(id) if id == "settings" => {
-                    app.open_window(Window::named("settings"), settings_options());
+                    let sw = Window::named("settings");
+                    if app.windows().contains(&sw) {
+                        app.show_window(sw);
+                        app.focus_window(sw);
+                    } else {
+                        app.open_window(sw, settings_options());
+                    }
                 }
                 TrayEvent::Menu(id) if id == "rebuild" => {
                     if let Some(ep) = read_endpoint() {
@@ -1129,7 +1157,7 @@ impl App for MeUi {
                         }
                         let input = ui
                             .text_input(&mut self.query)
-                            .placeholder("搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config")
+                            .placeholder(self.placeholder.clone())
                             .w_fill()
                             .h(44.0)
                             .unframed()
@@ -1505,6 +1533,11 @@ fn main() -> Result<(), cpui::Error> {
     let show_disk = cfg.as_ref().and_then(|v| v.get("show_disk").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_mem = cfg.as_ref().and_then(|v| v.get("show_mem").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_dock = cfg.as_ref().and_then(|v| v.get("show_dock").and_then(|x| x.as_bool())).unwrap_or(true);
+    let placeholder = cfg
+        .as_ref()
+        .and_then(|v| v.get("placeholder").and_then(|x| x.as_str()))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| DEFAULT_PLACEHOLDER.to_string());
     let mut candidates: Vec<String> = Vec::new();
     if let Some(p) = preferred {
         candidates.push(p);
@@ -1550,6 +1583,7 @@ fn main() -> Result<(), cpui::Error> {
     app.show_disk = show_disk;
     app.show_mem = show_mem;
     app.show_dock = show_dock;
+    app.placeholder = placeholder;
     app.instance = instance;
     cpui::run(options, app)
 }
