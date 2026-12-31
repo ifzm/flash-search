@@ -1080,6 +1080,11 @@ impl MappedIndex {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        // Access is random (postings/slot lookups), not sequential: turn off
+        // kernel readahead so a query doesn't pull unused 128KB+ windows.
+        unsafe {
+            libc::madvise(base, len, libc::MADV_RANDOM);
+        }
         let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
         let fail = |base: *mut c_void, msg: &str| -> io::Error {
             unsafe { libc::munmap(base, len) };

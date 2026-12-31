@@ -59,6 +59,8 @@ pub struct Shared {
     pub last_rebuild_unix: AtomicU64,
     pub rescan_needed: AtomicBool,
     pub last_event_id: AtomicU64,
+    /// Wall-clock ms of the last `state.txt` write (throttled to 1/s).
+    pub last_state_write_ms: AtomicU64,
     pub journal_bytes: AtomicU64,
     pub roots: Vec<String>,
     /// Absolute path of the daemon's data dir, to skip its own events.
@@ -368,11 +370,13 @@ fn dispatch(out: &mut Vec<u8>, path: &str, query: &str, shared: &Arc<Shared>) {
         "/stats" => {
             let rss = rss_bytes() as f64 / 1e6;
             let rss_peak = rss_peak_bytes() as f64 / 1e6;
+            let footprint = footprint_bytes() as f64 / 1e6;
             let lats = shared.latencies_ns.lock().unwrap();
             let (p50, p95) = percentiles(&lats);
             let s = format!(
-                "{{\"rss_mb\":{:.1},\"rss_peak_mb\":{:.1},\"uptime_s\":{},\"queries\":{},\"p50_ms\":{:.2},\"p95_ms\":{:.2}}}",
+                "{{\"rss_mb\":{:.1},\"footprint_mb\":{:.1},\"rss_peak_mb\":{:.1},\"uptime_s\":{},\"queries\":{},\"p50_ms\":{:.2},\"p95_ms\":{:.2}}}",
                 rss,
+                footprint,
                 rss_peak,
                 shared.started.elapsed().as_secs(),
                 shared.queries.load(Ordering::Relaxed),
@@ -468,6 +472,56 @@ fn rss_bytes() -> u64 {
         );
         if kr == libc::KERN_SUCCESS {
             info.resident_size as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Physical footprint (bytes): what Activity Monitor reports and what actually
+/// counts against memory pressure. Excludes clean file-backed mmap pages.
+fn footprint_bytes() -> u64 {
+    // `task_vm_info` (flavor TASK_VM_INFO = 22). libc does not expose the
+    // struct on Apple targets; layout matches <mach/task_info.h> (rev1+).
+    #[repr(C)]
+    struct TaskVmInfo {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+        min_address: u64,
+        max_address: u64,
+        tail: [u64; 40],
+    }
+    const TASK_VM_INFO: u32 = 22;
+    unsafe {
+        let mut info: TaskVmInfo = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<TaskVmInfo>()
+            / std::mem::size_of::<libc::natural_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            TASK_VM_INFO,
+            &mut info as *mut TaskVmInfo as libc::task_info_t,
+            &mut count,
+        );
+        if kr == libc::KERN_SUCCESS {
+            info.phys_footprint
         } else {
             0
         }
@@ -616,6 +670,7 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
         last_rebuild_unix: AtomicU64::new(0),
         rescan_needed: AtomicBool::new(false),
         last_event_id: AtomicU64::new(if since_when == watch::SINCE_NOW { 0 } else { since_when }),
+        last_state_write_ms: AtomicU64::new(0),
         journal_bytes: AtomicU64::new(journal_bytes),
         roots,
         data_dir: data_dir_bytes,

@@ -200,7 +200,23 @@ unsafe fn handle_events(
     apply_batch(shared, &events);
     if max_id > 0 {
         shared.last_event_id.store(max_id, Ordering::Relaxed);
-        write_state(shared, max_id);
+        // Throttle `state.txt` (write tmp + rename) to once per second: a
+        // burst of file churn should not rewrite metadata on every batch.
+        // A crash can lose <1s of event ids here; FSEvents redelivers from
+        // the older id on restart and `apply_batch` is an idempotent diff.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = shared.last_state_write_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 1000
+            && shared
+                .last_state_write_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            write_state(shared, max_id);
+        }
     }
 }
 
