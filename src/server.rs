@@ -197,7 +197,7 @@ pub fn maybe_rotate_journal(shared: &Arc<Shared>) {
     segs.push((next, dst));
     let overlay_big = {
         let ov = shared.overlay.read().unwrap();
-        ov.entries.len() > 300_000 || ov.names.len() > 200_000
+        ov.entries.len() > 100_000 || ov.names.len() > 60_000
     };
     drop(j);
     if archived > journal_archive_limit() || overlay_big {
@@ -516,7 +516,11 @@ fn dispatch(out: &mut Vec<u8>, path: &str, query: &str, shared: &Arc<Shared>) {
             let res = search(&live, &q, limit);
             drop(ov);
             drop(holder);
-            shared.queries.fetch_add(1, Ordering::Relaxed);
+            let qn = shared.queries.fetch_add(1, Ordering::Relaxed) + 1;
+            if qn % 512 == 0 {
+                // Periodically return freed query buffers to the OS.
+                crate::index::release_free_pages();
+            }
             {
                 let mut l = shared.latencies_ns.lock().unwrap();
                 if l.len() < 4096 {
