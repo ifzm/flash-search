@@ -348,6 +348,15 @@ fn settings_options() -> Options {
         .focused(true)
 }
 
+#[derive(Clone)]
+struct SettingsSnapshot {
+    shortcut_key: String,
+    limit: usize,
+    show_disk: bool,
+    show_mem: bool,
+    show_dock: bool,
+}
+
 struct MeUi {
     shortcuts: GlobalShortcuts,
     tray: Option<Tray>,
@@ -363,6 +372,7 @@ struct MeUi {
     shortcut_key: String,
     settings_msg: String,
     settings_section: usize,
+    settings_orig: Option<SettingsSnapshot>,
     instance: Option<SingleInstance>,
     shortcut_label: String,
     query: String,
@@ -411,6 +421,7 @@ impl MeUi {
             shortcut_key: String::new(),
             settings_msg: String::new(),
             settings_section: 0,
+            settings_orig: None,
             instance: None,
             shortcut_label: String::new(),
             query: String::new(),
@@ -587,6 +598,15 @@ impl MeUi {
         }
     }
     fn settings_ui(&mut self, ui: &mut Ui<'_>) {
+        if self.settings_orig.is_none() {
+            self.settings_orig = Some(SettingsSnapshot {
+                shortcut_key: self.shortcut_key.clone(),
+                limit: self.limit,
+                show_disk: self.show_disk,
+                show_mem: self.show_mem,
+                show_dock: self.show_dock,
+            });
+        }
         let p = Palette::for_ui(ui);
         let mut section = self.settings_section;
         let cur_key = self.shortcut_key.clone();
@@ -598,6 +618,7 @@ impl MeUi {
         let mut show_mem = self.show_mem;
         let mut show_dock = self.show_dock;
         let mut close = false;
+        let mut cancel = false;
         let shadow_col = Color::hex(0x000000).alpha(if p.app_dark { 0.55 } else { 0.22 });
         ui.column().w_fill().h_fill().p(SHADOW_M).children(|ui| {
             ui.row()
@@ -777,7 +798,21 @@ impl MeUi {
                                 ui.text(msg).text_color(p.accent).text_size(11.0).truncate();
                             }
                             ui.spacer();
-                            ui.row().w_fill().justify_end().children(|ui| {
+                            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                                let (_, cancel_btn) = ui
+                                    .row()
+                                    .h(28.0)
+                                    .px(14.0)
+                                    .items_center()
+                                    .rounded(7.0)
+                                    .bg(p.kbd)
+                                    .border(1.0, p.border)
+                                    .hover(|s| s.bg(p.row_hover))
+                                    .children_with_response(|ui| {
+                                        ui.text("取消").text_color(p.muted).text_size(12.0).font_medium();
+                                    });
+                                if cancel_btn.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                if cancel_btn.clicked() { cancel = true; }
                                 let (_, done) = ui
                                     .row()
                                     .h(28.0)
@@ -796,6 +831,31 @@ impl MeUi {
                 });
         });
         if section != self.settings_section { self.settings_section = section; }
+        if cancel {
+            if let Some(orig) = self.settings_orig.take() {
+                if orig.shortcut_key != self.shortcut_key {
+                    if let Some(sc) = Shortcut::parse(&self.shortcut_key) {
+                        self.shortcuts.unregister(sc);
+                    }
+                    self.shortcut_key = orig.shortcut_key.clone();
+                    self.shortcut_label = shortcut_label(&self.shortcut_key);
+                    if let Some(sc) = Shortcut::parse(&self.shortcut_key) {
+                        let _ = self.shortcuts.register(sc, "呼出 mac-everything 搜索");
+                    }
+                }
+                self.limit = orig.limit;
+                self.show_disk = orig.show_disk;
+                self.show_mem = orig.show_mem;
+                if self.show_dock != orig.show_dock {
+                    self.show_dock = orig.show_dock;
+                    self.dock_applied = None;
+                }
+                self.settings_msg.clear();
+                self.save_config();
+            }
+            ui.close_window();
+            return;
+        }
         if let Some(k) = new_key { self.change_shortcut(k); }
         if let Some(n) = new_limit { self.limit = n; self.settings_msg = format!("结果上限已设为 {n} 条"); self.save_config(); }
         if show_disk != self.show_disk || show_mem != self.show_mem {
@@ -807,7 +867,10 @@ impl MeUi {
             self.show_dock = show_dock;
             self.save_config();
         }
-        if close { ui.close_window(); }
+        if close {
+            self.settings_orig = None;
+            ui.close_window();
+        }
     }
 
     fn do_open(&mut self, idx: usize, reveal: bool) {
