@@ -16,7 +16,7 @@
 
 </div>
 
-![Flash Search](assets/screenshots/hero.png)
+![Flash Search](assets/screenshots/launcher.png)
 
 <div align="center"><sub><a href="assets/screenshots/settings.png">Settings</a> · Default launcher · 2.9M entries indexed · ~0.1 ms search · ~6–15 MB daemon footprint</sub></div>
 
@@ -53,7 +53,7 @@ Measured on an Apple M1 Max, 2.9M entries / ~940K unique names, macOS 15:
 
 | Default launcher | Settings |
 |---|---|
-| ![Default launcher](assets/screenshots/hero.png) | ![Settings](assets/screenshots/settings.png) |
+| ![Default launcher](assets/screenshots/launcher.png) | ![Settings](assets/screenshots/settings.png) |
 
 ## Installation
 

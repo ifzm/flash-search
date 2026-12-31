@@ -16,7 +16,7 @@
 
 </div>
 
-![Flash Search](assets/screenshots/hero.png)
+![Flash Search](assets/screenshots/launcher.png)
 
 <div align="center"><sub><a href="assets/screenshots/settings.png">设置界面</a> · 默认启动器 · 290 万条目索引 · 约 0.1 ms 查询 · daemon 物理内存约 6–15 MB</sub></div>
 
@@ -53,7 +53,7 @@ Apple M1 Max，290 万条目 / 约 94 万唯一文件名，macOS 15：
 
 | 默认面板 | 设置 |
 |---|---|
-| ![默认面板](assets/screenshots/hero.png) | ![设置](assets/screenshots/settings.png) |
+| ![默认面板](assets/screenshots/launcher.png) | ![设置](assets/screenshots/settings.png) |
 
 ## 安装
 
