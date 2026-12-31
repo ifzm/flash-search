@@ -129,6 +129,10 @@ fn fmt_int(n: u64) -> String {
     out
 }
 
+fn is_cloud_path(p: &str) -> bool {
+    p.contains("/Library/CloudStorage/") || p.contains("/Library/Mobile Documents/")
+}
+
 fn open_path(path: &str, reveal: bool) {
     let mut cmd = std::process::Command::new("open");
     if reveal {
@@ -288,6 +292,16 @@ impl Default for Stats {
     }
 }
 
+struct SearchReq {
+    seq: u64,
+    query: String,
+    limit: usize,
+}
+struct SearchResp {
+    seq: u64,
+    res: Result<(Vec<Hit>, u64, f64), String>,
+}
+
 struct MeUi {
     shortcuts: GlobalShortcuts,
     tray: Option<Tray>,
@@ -319,10 +333,20 @@ struct MeUi {
     scroll_to: Option<usize>,
     focus_input: bool,
     menu_action: Option<(usize, u8)>,
+    show_disk: bool,
+    show_mem: bool,
+    seq: u64,
+    pending_seq: Option<u64>,
+    req_tx: std::sync::mpsc::Sender<SearchReq>,
+    resp_rx: std::sync::mpsc::Receiver<SearchResp>,
+    req_rx: Option<std::sync::mpsc::Receiver<SearchReq>>,
+    resp_tx: Option<std::sync::mpsc::Sender<SearchResp>>,
 }
 
 impl MeUi {
     fn new(shortcuts: GlobalShortcuts) -> MeUi {
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel();
         MeUi {
             shortcuts,
             tray: None,
@@ -354,6 +378,14 @@ impl MeUi {
             scroll_to: None,
             focus_input: false,
             menu_action: None,
+            show_disk: true,
+            show_mem: true,
+            seq: 0,
+            pending_seq: None,
+            req_tx,
+            resp_rx,
+            req_rx: Some(req_rx),
+            resp_tx: Some(resp_tx),
         }
     }
 
@@ -434,32 +466,37 @@ impl MeUi {
         };
     }
 
-    fn search(&mut self) {
+    fn start_search(&mut self) {
         self.searched = self.query.clone();
-        let Some(ep) = read_endpoint() else {
-            self.stats.daemon_ok = false;
-            self.stats.err = "无法读取 endpoint.json".into();
-            self.results.clear();
-            self.total = 0;
-            self.try_spawn_daemon();
-            return;
-        };
-        let q = self.query.trim();
+        let q = self.query.trim().to_string();
         if q.is_empty() {
+            self.terms.clear();
             self.results.clear();
             self.total = 0;
             self.selected = 0;
             self.last_ms = None;
+            self.pending_seq = None;
             return;
         }
-        self.terms = query_terms(q);
-        let path = format!("/search?limit={}&q={}", self.limit, pct_encode(q));
-        match http_get(&ep, &path) {
-            Ok(body) => {
-                if let Some((hits, total, took)) = parse_hits(&body) {
+        self.terms = query_terms(&q);
+        self.seq += 1;
+        let seq = self.seq;
+        self.pending_seq = Some(seq);
+        let _ = self.req_tx.send(SearchReq { seq, query: q, limit: self.limit });
+    }
+
+    fn poll_search(&mut self) {
+        while let Ok(r) = self.resp_rx.try_recv() {
+            if Some(r.seq) != self.pending_seq {
+                continue;
+            }
+            self.pending_seq = None;
+            match r.res {
+                Ok((hits, total, took)) => {
                     self.results = hits;
                     self.total = total;
                     self.selected = 0;
+                    self.scroll_to = Some(0);
                     self.last_ms = Some(took);
                     self.lat.push(took);
                     if self.lat.len() > 60 {
@@ -467,16 +504,17 @@ impl MeUi {
                     }
                     self.stats.daemon_ok = true;
                 }
-            }
-            Err(e) => {
-                self.stats.daemon_ok = false;
-                self.stats.err = e;
+                Err(e) => {
+                    self.stats.daemon_ok = false;
+                    self.stats.err = e;
+                    self.try_spawn_daemon();
+                }
             }
         }
     }
 
     fn save_config(&self) {
-        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit});
+        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_disk": self.show_disk, "show_mem": self.show_mem});
         let _ = std::fs::write(data_dir().join("ui-config.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
     }
     fn change_shortcut(&mut self, key: &str) {
@@ -504,6 +542,8 @@ impl MeUi {
         let mut new_key: Option<&'static str> = None;
         let mut new_limit: Option<usize> = None;
         let mut close = false;
+        let mut show_disk = self.show_disk;
+        let mut show_mem = self.show_mem;
         ui.column().w_fill().h_fill().bg(p.panel).p(22.0).gap(14.0).children(|ui| {
             ui.text("设置").text_color(p.text).text_size(17.0).font_semibold();
             ui.text("全局快捷键").text_color(p.muted).text_size(12.0);
@@ -522,6 +562,11 @@ impl MeUi {
                     if btn.clicked() { new_limit = Some(n); }
                 }
             });
+            ui.text("状态栏显示").text_color(p.muted).text_size(12.0);
+            ui.row().gap(18.0).children(|ui| {
+                ui.checkbox(&mut show_disk, "磁盘占用");
+                ui.checkbox(&mut show_mem, "内存占用");
+            });
             if !msg.is_empty() { ui.text(msg).text_color(p.accent).text_size(12.0).truncate(); }
             ui.spacer();
             ui.text("修改立即生效并写入 ui-config.json；失焦或点击条目后自动隐藏面板。")
@@ -532,6 +577,11 @@ impl MeUi {
         });
         if let Some(k) = new_key { self.change_shortcut(k); }
         if let Some(n) = new_limit { self.limit = n; self.settings_msg = format!("结果上限已设为 {n} 条"); self.save_config(); }
+        if show_disk != self.show_disk || show_mem != self.show_mem {
+            self.show_disk = show_disk;
+            self.show_mem = show_mem;
+            self.save_config();
+        }
         if close { ui.close_window(); }
     }
     fn do_open(&mut self, idx: usize, reveal: bool) {
@@ -665,7 +715,7 @@ impl App for MeUi {
                         Window::named("settings"),
                         Options::new("mac-everything 设置")
                             .app_id("com.maceverything.ui")
-                            .size(460.0, 320.0)
+                            .size(460.0, 370.0)
                             .resizable(false)
                             .centered(),
                     );
@@ -686,6 +736,25 @@ impl App for MeUi {
             self.settings_ui(ui);
             return;
         }
+        if let (Some(req_rx), Some(resp_tx)) = (self.req_rx.take(), self.resp_tx.take()) {
+            let w = ui.waker();
+            let _ = std::thread::Builder::new().name("me-search".into()).spawn(move || {
+                while let Ok(mut latest) = req_rx.recv() {
+                    while let Ok(n) = req_rx.try_recv() {
+                        latest = n;
+                    }
+                    let res = (|| -> Result<(Vec<Hit>, u64, f64), String> {
+                        let ep = read_endpoint().ok_or_else(|| "无法读取 endpoint.json".to_string())?;
+                        let path = format!("/search?limit={}&q={}", latest.limit, pct_encode(&latest.query));
+                        let body = http_get(&ep, &path)?;
+                        parse_hits(&body).ok_or_else(|| "bad search response".to_string())
+                    })();
+                    let _ = resp_tx.send(SearchResp { seq: latest.seq, res });
+                    w.wake();
+                }
+            });
+        }
+        self.poll_search();
         // The focused text input would otherwise consume Up/Down/Enter; take
         // them first for list navigation and item activation.
         let mut pending_enter = false;
@@ -798,7 +867,7 @@ impl App for MeUi {
                             .autofocus()
                             .response();
                         if input.changed() {
-                            self.search();
+                            self.start_search();
                         }
                         if input.submitted() && !self.results.is_empty() {
                             self.do_open(self.selected, false);
@@ -928,13 +997,16 @@ impl App for MeUi {
                                             .items_center()
                                             .gap(1.0)
                                             .children(|ui| {
-                                                let meta = if it.kind == "file" {
+                                                let mut meta = if it.kind == "file" {
                                                     fmt_size(it.size)
                                                 } else if it.kind == "dir" {
                                                     "文件夹".to_string()
                                                 } else {
                                                     "替身".to_string()
                                                 };
+                                                if is_cloud_path(&it.path) {
+                                                    meta = format!("☁ {meta}");
+                                                }
                                                 ui.text(meta)
                                                     .text_color(p.muted)
                                                     .text_size(11.0)
@@ -1045,8 +1117,12 @@ impl App for MeUi {
                                 });
                             };
                             stat(ui, "索引", format!("{} 条", fmt_int(st.entries)));
-                            stat(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
-                            stat(ui, "内存", format!("{:.1} MB", st.mem_mb));
+                            if self.show_disk {
+                                stat(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
+                            }
+                            if self.show_mem {
+                                stat(ui, "内存", format!("{:.1} MB", st.mem_mb));
+                            }
                             if let Some(ms) = self.last_ms {
                                 ui.row().gap(4.0).items_center().children(|ui| {
                                     ui.text("耗时").text_color(p.faint).text_size(11.0);
@@ -1138,6 +1214,8 @@ fn main() -> Result<(), cpui::Error> {
         .and_then(|v| v.get("limit").and_then(|x| x.as_u64()))
         .map(|n| (n as usize).clamp(50, 1000))
         .unwrap_or(DEFAULT_LIMIT);
+    let show_disk = cfg.as_ref().and_then(|v| v.get("show_disk").and_then(|x| x.as_bool())).unwrap_or(true);
+    let show_mem = cfg.as_ref().and_then(|v| v.get("show_mem").and_then(|x| x.as_bool())).unwrap_or(true);
     let mut candidates: Vec<String> = Vec::new();
     if let Some(p) = preferred {
         candidates.push(p);
@@ -1180,6 +1258,8 @@ fn main() -> Result<(), cpui::Error> {
     app.shortcut_key = registered.unwrap_or_else(|| "ctrl-alt-space".into());
     app.shortcut_label = if label.is_empty() { shortcut_label(&app.shortcut_key) } else { label };
     app.limit = limit;
+    app.show_disk = show_disk;
+    app.show_mem = show_mem;
     app.instance = instance;
     cpui::run(options, app)
 }
