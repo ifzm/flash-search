@@ -968,10 +968,10 @@ fn main() -> Result<(), cpui::Error> {
     let label = registered.as_deref().map(shortcut_label).unwrap_or_default();
     let mut dark_theme = cpui::Theme::dark();
     dark_theme.muted_foreground = Color::hex(0x636b78);
-    dark_theme.font_size = 20.0;
+    dark_theme.font_size = 18.0;
     let mut light_theme = cpui::Theme::light();
     light_theme.muted_foreground = Color::hex(0x9aa1ad);
-    light_theme.font_size = 20.0;
+    light_theme.font_size = 18.0;
     let options = Options::new("mac-everything")
         .themes(light_theme, dark_theme)
         .app_id("com.maceverything.ui")
