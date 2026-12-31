@@ -33,7 +33,7 @@ macOS 上的 Everything：自建全盘文件名索引（`getattrlistbulk` 并行
 
 端到端（keep-alive HTTP 回环，含请求解析、JSON、线程唤醒）：`in:/` 70µs、`config` 65µs、`in:/Users` 75µs、`readme` 126µs；绝大多数查询 p50 在 40–130µs。
 
-其它：冷启动 24ms 到首个答案（endpoint 14ms）；启动后 RSS 11MB（mmap 惰性），数百次查询后 ~60–150MB；FSEvents 增量可见 0.12s；后台重建 ~16.5s（爬取 12.5s + 8 线程 n-gram/长词 3.4s + 写盘 0.2s）期间查询 p50 0.12ms 不中断，峰值 RSS ~840MB（阶段边界 `malloc_zone_pressure_relief` + 线程堆提前归还，`ME_NGRAM_THREADS` 可调）；索引 416.4MB（v12 分区表）；二进制 1.2MB。
+其它：进程冷启动 ~7ms 到 endpoint 可读、~8ms 可应答、首查端到端 ~0.7ms（实测见 `../docs/runtime-bench.md`）；启动后 RSS 31–47MB（mmap 惰性），查询后稳定 ~125MB；FSEvents 增量可见 83–150ms；后台重建 ~17s（爬取 12.5s + 8 线程 n-gram/长词 3.4s + 写盘 0.2s）期间查询 p50 0.12ms 不中断，峰值 RSS ~916MB；重建/首建完成后用只读 mmap 替换内存中的构建索引（常驻 RSS 回落到 ~396MB、物理 footprint ~4MB）；索引 416.4MB（v12 分区表）；二进制 1.2MB。
 
 **现在**：所有 25 类查询（单/多词、类型过滤、前缀/后缀/否定、扩展名、拼音、`in:` 任意范围）全部亚毫秒（p50 0.062ms / p95 0.28ms / max 0.57ms）；相对旧引擎 p50 39×、p95 21×，短词/类型/in 类 100–3300×。剩余延迟主要在 HTTP/uTools 侧（端到端 40–130µs）。
 
@@ -117,7 +117,7 @@ me search / bench / verify / attrs / roots      开发与回归工具
 ```
 GET /search?q=readme&limit=20  → {"took_ms":0.118,"total":21074,"names":396,"hits":[{"name","path","kind","size","mtime"}]}
 GET /health                    → entries / overlay_entries / journal_bytes / rebuilding / rescan_needed / last_event_id / roots ...
-GET /stats                     → rss_mb / uptime_s / queries / p50_ms / p95_ms
+GET /stats                     → rss_mb（当前）/ rss_peak_mb（峰值）/ uptime_s / queries / p50_ms / p95_ms
 GET /pause | /resume | /rebuild
 ```
 

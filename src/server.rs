@@ -367,11 +367,13 @@ fn dispatch(out: &mut Vec<u8>, path: &str, query: &str, shared: &Arc<Shared>) {
         }
         "/stats" => {
             let rss = rss_bytes() as f64 / 1e6;
+            let rss_peak = rss_peak_bytes() as f64 / 1e6;
             let lats = shared.latencies_ns.lock().unwrap();
             let (p50, p95) = percentiles(&lats);
             let s = format!(
-                "{{\"rss_mb\":{:.1},\"uptime_s\":{},\"queries\":{},\"p50_ms\":{:.2},\"p95_ms\":{:.2}}}",
+                "{{\"rss_mb\":{:.1},\"rss_peak_mb\":{:.1},\"uptime_s\":{},\"queries\":{},\"p50_ms\":{:.2},\"p95_ms\":{:.2}}}",
                 rss,
+                rss_peak,
                 shared.started.elapsed().as_secs(),
                 shared.queries.load(Ordering::Relaxed),
                 p50 / 1e6,
@@ -452,7 +454,28 @@ fn percentiles(v: &[u64]) -> (f64, f64) {
     (p50, p95)
 }
 
+/// Current resident set size (bytes) via `mach_task_basic_info`.
 fn rss_bytes() -> u64 {
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::mach_task_basic_info>()
+            / std::mem::size_of::<libc::natural_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            &mut info as *mut libc::mach_task_basic_info as libc::task_info_t,
+            &mut count,
+        );
+        if kr == libc::KERN_SUCCESS {
+            info.resident_size as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Peak resident set size since start (`getrusage.ru_maxrss`, bytes on macOS).
+fn rss_peak_bytes() -> u64 {
     unsafe {
         let mut ru: libc::rusage = std::mem::zeroed();
         libc::getrusage(libc::RUSAGE_SELF, &mut ru);
@@ -543,7 +566,11 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
         let _ = std::fs::write(&jpath, b"");
         let _ = std::fs::write(state_path(), format!("{} 0\n", since));
         since_when = since;
-        IndexHolder::Built(built)
+        // Reopen read-only mapped: keeps idle RSS at ~mmap-working-set instead
+        // of pinning the full built index in memory.
+        drop(built);
+        crate::index::release_free_pages();
+        IndexHolder::Mapped(MappedIndex::open(&idx_path)?)
     } else {
         since_when = if saved_id == 0 { watch::SINCE_NOW } else { saved_id };
         IndexHolder::Mapped(mapped.take().expect("mapped index opened above"))
@@ -702,6 +729,17 @@ fn do_rebuild(shared: &Arc<Shared>, reason: &str) {
     }
     let new_n_entries = built.entries.len() as u32;
     let new_n_names = built.arena_off.len() as u32 - 1;
+    // Swap in a read-only mmap of the saved file instead of keeping the whole
+    // built index (~700MB) resident; queries only need the mapped pages.
+    let mapped = match MappedIndex::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[me] rebuild: reopen failed: {}", e);
+            return;
+        }
+    };
+    drop(built);
+    crate::index::release_free_pages();
 
     // Reset journal, overlay and base index together. Queries take the
     // overlay read lock, so nothing observes a half-swapped state.
@@ -718,12 +756,15 @@ fn do_rebuild(shared: &Arc<Shared>, reason: &str) {
     {
         let mut ov = shared.overlay.write().unwrap();
         *ov = Overlay::new(new_n_entries, new_n_names);
-        *shared.index.write().unwrap() = Arc::new(IndexHolder::Built(built));
+        *shared.index.write().unwrap() = Arc::new(IndexHolder::Mapped(mapped));
     }
     shared.journal_bytes.store(0, Ordering::Relaxed);
     shared.rescan_needed.store(false, Ordering::Relaxed);
     shared.last_event_id.store(since, Ordering::Relaxed);
     write_state(shared, since);
+    // Return the freed build buffers' pages to the OS (macOS keeps MADV_FREE
+    // pages resident until pressure otherwise).
+    crate::index::release_free_pages();
     eprintln!(
         "[me] rebuild done in {:.2}s: {} entries ({} names)",
         t0.elapsed().as_secs_f64(),
