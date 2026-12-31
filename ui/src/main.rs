@@ -482,7 +482,7 @@ impl MeUi {
         let mut cands: Vec<PathBuf> = Vec::new();
         // Prefer the daemon bundled next to this executable (app bundle build),
         // so renamed apps never spawn an older standalone binary.
-        if let Ok(e) = &exe {
+        if let Some(e) = &exe {
             if let Some(dir) = e.parent() {
                 cands.push(dir.join("me"));
                 cands.push(dir.join("../Resources/me"));
