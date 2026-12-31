@@ -1,141 +1,141 @@
 <div align="center">
 
-<img src="assets/icon-256.png" width="128" alt="Flash Search app icon">
+<img src="assets/icon-256.png" width="128" alt="Flash Search 应用图标">
 
-# Flash Search
+# Flash Search · 闪电搜索
 
-**Instant, private, whole-disk file search for macOS — written in Rust.**
-*Everything-style name search without Spotlight, built for speed, low memory and low disk wear.*
+**macOS 上的极速、私密全盘文件名搜索工具 —— 纯 Rust 打造。**
+*不依赖 Spotlight 的 Everything 式搜索：极快、极省内存、对磁盘友好。*
 
-[![Platform](https://img.shields.io/badge/platform-macOS%2013%2B-black?logo=apple&logoColor=white)](#installation)
-[![Language](https://img.shields.io/badge/language-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Status](https://img.shields.io/badge/status-early%20preview-yellow)](#roadmap)
+[![平台](https://img.shields.io/badge/platform-macOS%2013%2B-black?logo=apple&logoColor=white)](#安装)
+[![语言](https://img.shields.io/badge/language-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![许可](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![状态](https://img.shields.io/badge/status-早期预览-yellow)](#路线图)
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[English](README.en.md) · [简体中文](README.md)
 
 </div>
 
 ![Flash Search](assets/screenshots/hero.png)
 
-<div align="center"><sub><a href="assets/screenshots/settings.png">Settings</a> · 2.9M entries indexed · ~0.1 ms search · ~6–15 MB daemon footprint</sub></div>
+<div align="center"><sub><a href="assets/screenshots/settings.png">设置界面</a> · 默认启动器 · 290 万条目索引 · 约 0.1 ms 查询 · daemon 物理内存约 6–15 MB</sub></div>
 
 ---
 
-## Features
+## 特性
 
-- **Blazing-fast name search** — 1–12 byte n-gram inverted index with per-kind accelerator slots. Typical server-side latency is **~0.1 ms**, including filters.
-- **Native, tiny UI** — built with [CPUI](https://cpui.io): CPU-rendered, no GPU context, 4 MB executable. Floating launcher with a virtual result list, per-type icons, match highlighting, context menu and full keyboard navigation.
-- **Real-time index updates** — FSEvents → directory diff → in-memory overlay + append-only journal. New or changed files are searchable in ~0.1 s. Journal segments rotate at 32 MB without re-crawling; the overlay is periodically compacted in memory (~4.4 s, no filesystem rescan).
-- **Low resource usage** — idle daemon physical footprint is ~4–15 MB; the ~368 MB index is mmap'd read-only and its clean file pages never count against memory pressure. Disk writes happen only when the filesystem actually changes.
-- **Zero background polling** — the daemon sleeps on FSEvents; the UI only polls `/stats` while visible.
-- **Expressive query syntax** — `in:` scope, `type:` kind filter, `ext:` extensions, `^prefix`, `suffix$`, `!negation`, `"quoted phrases"`.
-- **Complete launcher UX** — global hotkey (default `⌃⌥Space`, fully customisable), menu-bar item, optional Dock icon, settings window (shortcut, result limit, placeholder text, status-bar items, Dock toggle), optional uTools plugin.
-- **Self-healing** — a non-blocking watcher worker coalesces event bursts; missed FSEvents are reconciled with a debounced background rescan while queries keep serving at ~0.1 ms.
+- **极速文件名搜索**：1–12 字节 n-gram 倒排索引 + 按文件类型（kind）分层的加速槽。含过滤条件在内，服务端典型查询延迟 **约 0.1 ms**。
+- **原生小体积界面**：基于 [CPUI](https://cpui.io)，纯 CPU 渲染、无 GPU 上下文，可执行文件约 4 MB。悬浮搜索面板支持虚拟结果列表、按类型区分图标、命中词高亮、右键菜单与完整键盘操作。
+- **实时增量索引**：FSEvents → 目录级 diff → 内存 overlay + 追加式 journal。新建/改名/删除约 0.1 秒内可搜。journal 满 32 MB 自动归档轮转（不重爬）；overlay 达到阈值后在内存中合并压缩（约 4.4 秒，不扫盘）。
+- **极低资源占用**：daemon 空闲物理 footprint 约 6–15 MB；约 368 MB 的索引以只读 mmap 映射，干净文件页不计入内存压力。只有文件系统真的发生变化才写盘。
+- **空闲零轮询**：daemon 阻塞在 FSEvents 上；界面仅在可见时每秒读取 `/stats`。
+- **完整查询语法**：`in:` 范围、`type:` 类型、`ext:` 扩展名、`^前缀`、`后缀$`、`!排除`、`"短语"`。
+- **完整启动器体验**：全局快捷键（默认 `⌃⌥Space`，可自定义）、菜单栏图标、可选 Dock 图标、设置窗口（快捷键/结果上限/提示文案/状态栏显示项/Dock 开关）、可选 uTools 插件。
+- **自愈能力**：非阻塞 watcher 工作线程合并突发事件；FSEvents 丢事件时防抖后台重扫，期间查询仍保持约 0.1 ms 响应。
 
-## Performance
+## 性能实测
 
-Measured on an Apple M1 Max, 2.9M entries / ~940K unique names, macOS 15:
+Apple M1 Max，290 万条目 / 约 94 万唯一文件名，macOS 15：
 
-| Metric | Value |
+| 指标 | 数值 |
 |---|---:|
-| Index size | ~368 MB (`FSIDX13` mmap format) |
-| Query latency (40 query classes) | **p50 0.12 ms · p95 0.30 ms** |
-| End-to-end over keep-alive HTTP (incl. JSON) | p50 ~0.3 ms |
-| First search after launch (daemon ready) | ~8 ms process start; first query < 1 ms |
-| Incremental visibility (create / rename / delete) | 80–150 ms |
-| Full index build (cold crawl + n-gram) | ~16.5 s (background only; peak RSS ~800 MB) |
-| In-memory compaction (no crawl) | ~4.4 s |
-| Daemon physical footprint | 4–15 MB (typical) |
-| UI idle footprint | ~30 MB (CPUI) |
+| 索引体积 | ~368 MB（`FSIDX13` mmap 格式） |
+| 查询延迟（40 类查询） | **p50 0.12 ms · p95 0.30 ms** |
+| keep-alive HTTP 端到端（含 JSON） | p50 ~0.3 ms |
+| 启动到可用（daemon 就绪） | 进程启动 ~8 ms；首查 < 1 ms |
+| 增量可见（新建/改名/删除） | 80–150 ms |
+| 全量构建（冷爬取 + n-gram） | ~16.5 s（仅后台；峰值 RSS ~800 MB） |
+| 内存合并压缩（不爬盘） | ~4.4 s |
+| daemon 物理内存 footprint | 4–15 MB（典型） |
+| UI 空闲内存 | ~30 MB（CPUI） |
 
-## Screenshots
+## 截图
 
-| Launcher | Settings |
+| 默认面板 | 设置 |
 |---|---|
-| ![Launcher](assets/screenshots/hero.png) | ![Settings](assets/screenshots/settings.png) |
+| ![默认面板](assets/screenshots/hero.png) | ![设置](assets/screenshots/settings.png) |
 
-## Installation
+## 安装
 
-### macOS (build locally)
+### macOS（本地构建）
 
-Requires macOS 13 or later.
+需要 macOS 13 或更高版本。
 
 ```sh
 git clone https://github.com/ifzm/flash-search.git
 cd flash-search
 
-# Build dist/Flash Search.app (daemon + UI + icon)
+# 构建 dist/Flash Search.app（含 daemon、界面与图标）
 sh scripts/build-app.sh
 
-# Optional: install to ~/Applications and register LaunchAgents (com.flashsearch.*)
+# 可选：安装到 ~/Applications 并注册 LaunchAgent（com.flashsearch.*）
 sh scripts/install.sh
 
-open "~/Applications/Flash Search.app"   # or: open "dist/Flash Search.app"
+open "~/Applications/Flash Search.app"   # 或：open "dist/Flash Search.app"
 ```
 
-On first launch the UI starts the bundled daemon automatically if it is not running.
+首次启动时，如果 daemon 未运行，界面会自动拉起应用包内的 daemon。
 
-> **Full Disk Access (recommended):** grant it to `Flash Search.app/Contents/MacOS/flashsearch` under *System Settings → Privacy & Security → Full Disk Access* so `~/Library` and other protected folders can be indexed.
+> **完全磁盘访问权限（推荐）**：在「系统设置 → 隐私与安全性 → 完全磁盘访问」中添加 `Flash Search.app/Contents/MacOS/flashsearch`，以便索引 `~/Library` 等受保护目录。
 
-### From source
+### 从源码运行
 
 ```sh
-# Requirements: latest stable Rust toolchain, Xcode command line tools (macOS)
-cargo build --release                 # daemon: target/release/flashsearch
-(cd ui && cargo build --release)     # UI:     ui/target/release/flashsearch-ui
+# 依赖：最新稳定版 Rust 工具链、Xcode Command Line Tools（macOS）
+cargo build --release                 # daemon：target/release/flashsearch
+(cd ui && cargo build --release)     # 界面：ui/target/release/flashsearch-ui
 
-./target/release/flashsearch index   # build the index once (or let the daemon do it)
-./target/release/flashsearch serve   # run the daemon
+./target/release/flashsearch index   # 首次建立索引（也可交给 daemon 自动完成）
+./target/release/flashsearch serve   # 启动常驻服务
 ```
 
-## Usage
+## 使用
 
-### Keys
+### 快捷键
 
-| Key | Action |
+| 按键 | 作用 |
 |---|---|
-| `⌃⌥Space` (default, configurable) | Show / hide the launcher |
-| Type | Search as you type |
-| `↑` / `↓` | Move selection |
-| `↵` | Open file or folder |
-| `⌘↵` | Reveal in Finder |
-| `Esc` | Hide and clear |
+| `⌃⌥Space`（默认，可自定义） | 呼出 / 收起搜索面板 |
+| 直接输入 | 即时搜索 |
+| `↑` / `↓` | 上下选择结果 |
+| `↵` | 打开文件 / 文件夹 |
+| `⌘↵` | 在 Finder 中显示 |
+| `Esc` | 收起并清空 |
 
-You can also open the launcher from the menu-bar icon or the Dock icon. Click any result to open it, right-click for **Open / Reveal in Finder / Copy path**. Opening a result hides and clears the launcher; losing focus hides it after a short grace period.
+也可以通过菜单栏图标或 Dock 图标呼出。单击结果即打开，右键菜单提供 **打开 / 在 Finder 中显示 / 复制路径**。打开结果后自动收起并清空；失焦（有短暂宽限）也会自动隐藏。
 
-### Query syntax
+### 查询语法
 
-| Example | Meaning |
+| 示例 | 含义 |
 |---|---|
-| `readme` | Names containing `readme` (multiple words are AND-ed) |
-| `"foo bar"` | Exact phrase |
-| `in:~/Downloads` · `in:/usr/share` | Restrict to a directory subtree |
-| `type:dir` · `type:file` · `type:link` | Filter by entry kind |
-| `ext:pdf,md` | Filter by extension(s) |
-| `^config` | Name starts with `config` |
-| `readme$` | Name ends with `readme` |
-| `!draft` | Exclude matches containing `draft` |
-| `in:~/Downloads type:file ext:pdf` | Combine filters |
+| `readme` | 名称包含 `readme`（多个词为 AND） |
+| `"foo bar"` | 精确短语 |
+| `in:~/Downloads` · `in:/usr/share` | 限定目录子树 |
+| `type:dir` · `type:file` · `type:link` | 按类型过滤 |
+| `ext:pdf,md` | 按扩展名过滤 |
+| `^config` | 以 `config` 开头 |
+| `readme$` | 以 `readme` 结尾 |
+| `!draft` | 排除包含 `draft` 的结果 |
+| `in:~/Downloads type:file ext:pdf` | 组合条件 |
 
-Ranking: exact > prefix > word-start > substring, then shorter names first.
+排序优先级：完全匹配 > 前缀 > 词首 > 子串，同级更短的名字优先。
 
-### Settings
+### 设置
 
-Open settings from the gear button in the search bar or from the menu-bar menu:
+从搜索框右侧的齿轮按钮或菜单栏菜单打开设置：
 
-- **Shortcut** — presets `⌃⌥Space` / `⌥⇧Space` / `⌘⇧Space`, or record any custom `⌘ / ⌃ / ⌥ + key` combination (or `F1–F12`).
-- **Search** — result limit (`100 / 200 / 500`) and custom placeholder text.
-- **Status bar** — toggle index count, disk usage and memory usage (live values shown alongside).
-- **Access** — optional Dock icon (a handy fallback when the menu bar is crowded).
+- **快捷键**：预设 `⌃⌥Space` / `⌥⇧Space` / `⌘⇧Space`，也可录制任意 `⌘/⌃/⌥ + 按键` 组合（或 `F1–F12`）。
+- **搜索结果**：结果上限（`100 / 200 / 500` 条）与输入框提示文案。
+- **状态栏**：索引数 / 磁盘占用 / 内存占用 的显示开关（右侧实时显示当前值）。
+- **入口**：是否在 Dock 显示图标（菜单栏拥挤时的备用入口）。
 
-Settings are stored in `~/Library/Application Support/Flash Search/ui-config.json`:
+设置保存在 `~/Library/Application Support/Flash Search/ui-config.json`：
 
 ```json
 {
   "shortcut": "ctrl-alt-space",
   "limit": 200,
-  "placeholder": "Search file names… try in:Downloads · type:dir · ext:pdf · ^config",
+  "placeholder": "搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config",
   "show_index": true,
   "show_disk": true,
   "show_mem": true,
@@ -143,37 +143,37 @@ Settings are stored in `~/Library/Application Support/Flash Search/ui-config.jso
 }
 ```
 
-## Architecture
+## 架构
 
 ```text
-┌──────────────────────────────┐        loopback HTTP (keep-alive)        ┌───────────────────────────────┐
-│ flashsearch-ui (CPUI)        │  GET /search?q=&limit=   ───────────────▶ │ flashsearch (daemon, Rust)    │
-│  launcher · tray · settings  │ ◀───────────────────────  JSON hits      │  parallel crawler             │
-│  virtual list · hotkey       │  GET /stats · /health                     │  FSIDX13 index (mmap)         │
-│  context menu · opens files  │                                           │  n-gram + accelerator slots   │
+┌──────────────────────────────┐        本机回环 HTTP（keep-alive）        ┌───────────────────────────────┐
+│ flashsearch-ui（CPUI）        │  GET /search?q=&limit=   ───────────────▶ │ flashsearch（daemon, Rust）    │
+│  搜索面板 · 托盘 · 设置       │ ◀───────────────────────  JSON hits      │  并行爬取器                    │
+│  虚拟列表 · 全局热键          │  GET /stats · /health                     │  FSIDX13 索引（mmap）          │
+│  右键菜单 · 打开/显示文件     │                                           │  n-gram + 加速槽               │
 └──────────────────────────────┘                                           │  FSEvents → overlay + journal │
-                                                                          │  compaction without rescan    │
+                                                                          │  免爬盘内存合并压缩            │
                                                                           └───────────────────────────────┘
 ```
 
-- **`flashsearch`** — parallel crawler using `getattrlistbulk(2)` with fd-passing between workers; packed single-file mmap index (names, entries, CSRs, prefix tables, n-gram postings and accelerator slots); in-memory overlay + append-only journal for changes; background rebuild/compaction.
-- **`flashsearch-ui`** — one CPUI binary containing the search panel, menu-bar item, global shortcut and settings window. It talks to the daemon over authenticated loopback HTTP; searches run on a worker thread so the UI never blocks.
-- **Storage** (`~/Library/Application Support/Flash Search/`): `index.bin` (read-only mmap), `journal.bin` + `journal.N.bin` (incremental segments), `state.txt`, `endpoint.json` (random port + token, mode 0600), `ui-config.json`.
+- **`flashsearch`**：基于 `getattrlistbulk(2)` 的并行爬取（worker 间传递目录 fd）；单文件紧凑 mmap 索引（名字、条目、各类 CSR、前缀表、n-gram 倒排与加速槽）；内存 overlay + 追加式 journal 处理增量；支持后台重建与内存合并压缩。
+- **`flashsearch-ui`**：单个 CPUI 二进制，包含搜索面板、菜单栏图标、全局快捷键与设置窗口。通过带 token 的本机回环 HTTP 与 daemon 通信；搜索请求在后台线程执行，不阻塞界面。
+- **数据目录**（`~/Library/Application Support/Flash Search/`）：`index.bin`（只读 mmap）、`journal.bin` + `journal.N.bin`（增量段）、`state.txt`、`endpoint.json`（随机端口 + token，权限 0600）、`ui-config.json`。
 
-### CLI
+### 命令行
 
 ```text
-flashsearch serve [--port N] [--rebuild] [--root P]...   Run the daemon
-flashsearch index [--root P]...                          Rebuild the index and reset journal/state
-flashsearch search <query> [--limit N]                   One-shot CLI search
-flashsearch diffquery --n N                              Differential test: new engine vs reference
-flashsearch qstat <term>...                              Inspect postings and steady-state timing
-flashsearch verify | bench | attrs | roots               Diagnostics tools
+flashsearch serve [--port N] [--rebuild] [--root P]...   启动常驻服务
+flashsearch index [--root P]...                          重建索引并重置 journal/state
+flashsearch search <query> [--limit N]                   单次命令行查询
+flashsearch diffquery --n N                              新旧引擎差分对拍
+flashsearch qstat <term>...                              查看词项倒排规模与稳态耗时
+flashsearch verify | bench | attrs | roots               诊断与开发工具
 ```
 
 ### HTTP API
 
-Bound to `127.0.0.1` on a random port; `{port, token}` is written to `endpoint.json`. Requests require `Authorization: Bearer <token>`.
+仅监听 `127.0.0.1` 随机端口，`{port, token}` 写入 `endpoint.json`。请求需带 `Authorization: Bearer <token>`。
 
 ```text
 GET /search?q=readme&limit=20   → {"took_ms":0.12,"total":21074,"names":396,"hits":[{"name","path","kind","size","mtime"}]}
@@ -182,22 +182,22 @@ GET /stats                      → rss_mb, footprint_mb, rss_peak_mb, uptime_s,
 GET /rebuild | /pause | /resume
 ```
 
-## Roadmap
+## 路线图
 
-- [ ] **Windows support** — `ReadDirectoryChangesW` / USN journal watcher, `FindFirstFileExW` crawler, `ShellExecute` / clipboard integration, `%LOCALAPPDATA%` storage, CI matrix for macOS + Windows.
-- [ ] Scoped subtree rescan for dropped watcher events and optional ignore lists for build directories.
-- [ ] Quick Look preview, drag-out, multi-select.
-- [ ] Incremental on-disk segments (LSM-style) instead of rebuild-on-compaction.
-- [ ] Packaging: signed/notarized macOS builds and a Windows installer.
+- [ ] **Windows 版本**：`ReadDirectoryChangesW` / USN Journal 监听、`FindFirstFileExW` 爬取、`ShellExecute` / 剪贴板集成、`%LOCALAPPDATA%` 数据目录、macOS + Windows CI 矩阵。
+- [ ] 丢事件时按子树精准重扫（而非全盘），以及构建目录忽略列表。
+- [ ] Quick Look 预览、拖拽、多选。
+- [ ] 磁盘增量段（LSM 风格）取代合并时整写。
+- [ ] 发布打包：macOS 签名/公证、Windows 安装包。
 
-## Contributing
+## 参与贡献
 
-Issues and pull requests are welcome. Before submitting changes, please run `flashsearch diffquery` and `cargo build --release`. For larger changes, open an issue first to discuss the design.
+欢迎提交 Issue 与 Pull Request。提交前请运行 `flashsearch diffquery` 和 `cargo build --release`；较大的改动请先开 Issue 讨论设计。
 
-## License
+## 许可
 
 [MIT](LICENSE) © 2026 Jim
 
-## Acknowledgements
+## 致谢
 
-Built with [CPUI](https://cpui.io) (CPU-rendered UI), [`pinyin`](https://crates.io/crates/pinyin), [`memchr`](https://crates.io/crates/memchr) and [`libc`](https://crates.io/crates/libc). Logo and brand assets live in [`assets/`](assets).
+使用 [CPUI](https://cpui.io)（CPU 渲染 UI）、[`pinyin`](https://crates.io/crates/pinyin)、[`memchr`](https://crates.io/crates/memchr) 与 [`libc`](https://crates.io/crates/libc) 构建。Logo 与品牌资源见 [`assets/`](assets)。
