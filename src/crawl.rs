@@ -339,8 +339,16 @@ pub fn crawl(roots: &[String], opts: &CrawlOpts) -> CrawlResult {
     }
     bases.push(total);
 
+    // Sum counters before consuming the worker outputs so each worker's entry
+    // buffer is freed as soon as its entries have been copied.
+    let mut counts = [0u64; 7];
+    for out in &outs {
+        for i in 0..7 {
+            counts[i] += out.counts[i];
+        }
+    }
     let mut entries: Vec<Entry> = Vec::with_capacity(total as usize);
-    for (w, out) in outs.iter().enumerate() {
+    for (w, out) in outs.into_iter().enumerate() {
         for e in &out.entries {
             let mut copy = *e;
             copy.name = maps[w][e.name as usize];
@@ -354,13 +362,6 @@ pub fn crawl(roots: &[String], opts: &CrawlOpts) -> CrawlResult {
         }
     }
     debug_assert_eq!(entries.len(), total as usize);
-
-    let mut counts = [0u64; 7];
-    for out in &outs {
-        for i in 0..7 {
-            counts[i] += out.counts[i];
-        }
-    }
 
     CrawlResult {
         entries,

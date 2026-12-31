@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use crate::index::{LiveIndex, KIND_DIR, KIND_FILE, KIND_LINK};
-use crate::ngram::GramView;
+use crate::ngram::{GramView, ACCEL_K};
 
 #[derive(Clone, Debug)]
 pub struct Term {
@@ -1092,11 +1092,21 @@ fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<
         return None;
     }
     if let Some(kind) = q.kind {
-        // Kind filter: the posting path enumerates every candidate, so totals
-        // and hits are exact. (Single-byte terms have no unigram postings and
-        // stay on the legacy path.) Pinyin participates only in unfiltered
-        // single-term queries, matching the legacy engine.
-        if t.text.len() < 2 {
+        // Kind filter. Fastest: accel slot per-kind totals + ranked tier lists
+        // (works for 1..=4 byte frequent grams). Single-byte terms have no
+        // unigram postings, so if the slot cannot answer they fall back to the
+        // legacy engine; longer terms use the complete posting path.
+        // Pinyin participates only in unfiltered single-term queries, matching
+        // the legacy engine.
+        let tl = t.text.len();
+        if tl <= 4 {
+            if let Some(slot) = index.base.gram.slot_for_term(&t.text) {
+                if let Some(r) = try_kind_accel(index, &t.text, kind, limit, slot) {
+                    return Some(r);
+                }
+            }
+        }
+        if tl < 2 {
             return None;
         }
         return Some(search_single_term(index, &t.text, limit, Some(kind)));
@@ -1104,6 +1114,165 @@ fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<
     Some(search_single_term(index, &t.text, limit, None))
 }
 
+
+
+/// Delta adjustment for kind-filtered totals: sums overlay per-(name, kind)
+/// changes over names literally matching the term.
+fn delta_kind_adjust(index: &LiveIndex<'_>, term: &[u8], kind: u8) -> i64 {
+    let ov = index.ov;
+    if ov.delta_kind.is_empty() {
+        return 0;
+    }
+    let finder = memchr::memmem::Finder::new(term);
+    let mut adj = 0i64;
+    for (&key, &d) in &ov.delta_kind {
+        if d == 0 || (key & 0xff) as u8 != kind {
+            continue;
+        }
+        let nid = (key >> 8) as u32;
+        if finder.find(index.name_bytes(nid)).is_some() {
+            adj += d;
+        }
+    }
+    adj
+}
+
+/// Kind-filtered single term answered from an accel slot: per-kind totals plus
+/// the three ranked tier lists. Returns `None` when the (truncated) tier lists
+/// cannot fill `limit` hits, so the caller falls back to the complete posting
+/// path for exact hits.
+fn try_kind_accel(
+    index: &LiveIndex<'_>,
+    term: &[u8],
+    kind: u8,
+    limit: usize,
+    slot: usize,
+) -> Option<SearchResult> {
+    let t0 = Instant::now();
+    let base = index.base;
+    let gram = &base.gram;
+    let tl = term.len();
+    let mut res = SearchResult::default();
+    let total = gram.slot_kind_total(slot, kind) as i64 + delta_kind_adjust(index, term, kind);
+    let finder = memchr::memmem::Finder::new(term);
+
+    let emit_name = |res: &mut SearchResult, id: u32, score: u32| {
+        for &eid in base.kind_entries(id, kind) {
+            if res.hits.len() >= limit {
+                return;
+            }
+            if let Some(e) = index.entry(eid) {
+                res.hits.push(Hit {
+                    path: index.path_of(eid),
+                    name: index.name_str(id).to_string(),
+                    kind: e.kind,
+                    size: e.size,
+                    mtime: e.mtime,
+                    score,
+                });
+            }
+        }
+        if let Some(v) = index.ov.extra_entries.get(&id) {
+            for &eid in v {
+                if res.hits.len() >= limit {
+                    return;
+                }
+                if let Some(e) = index.entry(eid) {
+                    if e.kind == kind {
+                        res.hits.push(Hit {
+                            path: index.path_of(eid),
+                            name: index.name_str(id).to_string(),
+                            kind: e.kind,
+                            size: e.size,
+                            mtime: e.mtime,
+                            score,
+                        });
+                    }
+                }
+            }
+        }
+    };
+
+    // Overlay names are not in the base tier lists. Bucket them by their own
+    // tier so they can be merged into the same per-tier rank order.
+    let mut ov_by_tier: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for id in overlay_literal_ids(index, term) {
+        let name = index.name_bytes(id);
+        if let Some(pos) = finder.find(name) {
+            let score = score_at(name, pos, tl);
+            let tier = if pos == 0 {
+                0
+            } else if !is_word_byte(name[pos - 1]) {
+                1
+            } else {
+                2
+            };
+            ov_by_tier[tier].push(pack_key(score, name.len(), id));
+        }
+    }
+
+    // Per tier: base tier list (top ACCEL_K) plus overlay names of that tier,
+    // merged in rank order. A truncated tier that cannot fill the page means
+    // hidden base names could still outrank later tiers -> fall back.
+    let single_byte = tl == 1;
+    let mut ids: Vec<u32> = Vec::new();
+    let mut matched_names: u64 = 0;
+    for tier in 0..3 {
+        ids.clear();
+        if single_byte {
+            if !gram.bytek_tier_ids(term[0], kind, tier, &mut ids) {
+                return None;
+            }
+        } else {
+            gram.slot_tier_ids(slot, tier, &mut ids);
+        }
+        let truncated = ids.len() == ACCEL_K;
+
+        let mut cands: Vec<u64> = Vec::with_capacity(ids.len() + ov_by_tier[tier].len());
+        for &id in &ids {
+            let len =
+                (base.arena_off[id as usize + 1] - base.arena_off[id as usize] - 1) as usize;
+            let base_score = match tier {
+                0 => {
+                    if len == tl {
+                        1200
+                    } else {
+                        1000
+                    }
+                }
+                1 => 700,
+                _ => 400,
+            };
+            cands.push(pack_key(
+                base_score + 64u32.saturating_sub(len as u32),
+                len,
+                id,
+            ));
+        }
+        cands.extend_from_slice(&ov_by_tier[tier]);
+        cands.sort_unstable_by(|a, b| b.cmp(a));
+        matched_names += cands.len() as u64;
+        for &k in &cands {
+            if res.hits.len() >= limit {
+                break;
+            }
+            emit_name(&mut res, key_id(k), key_score(k));
+        }
+        if res.hits.len() >= limit {
+            break;
+        }
+        if truncated {
+            return None; // could be hidden base names in this tier
+        }
+    }
+    if res.hits.len() < limit {
+        return None;
+    }
+    res.total = total.max(0) as u64;
+    res.names_matched = matched_names;
+    res.took_ns = t0.elapsed().as_nanos();
+    Some(res)
+}
 
 /// Single positive free-text term, no filters. Literal matches come from the
 /// accel slot (1..=4 byte frequent grams) or from posting intersection;
@@ -1128,13 +1297,10 @@ fn search_single_term(
     let mut lit_all: Option<Vec<u32>> = None;
 
     // ---- literal matches in the base index -------------------------------
-    // Kind-filtered queries need the complete candidate set, so they never
-    // take the (truncated) accel-slot shortcut.
-    let lit_slot = if kind_only.is_none() && tl <= 4 {
-        gram.slot_for_term(term)
-    } else {
-        None
-    };
+    let slot0 = if tl <= 4 { gram.slot_for_term(term) } else { None };
+    // Kind-filtered queries reaching this point use the posting path, which
+    // must be complete for exact per-kind totals (no accel shortcut here).
+    let lit_slot = if kind_only.is_none() { slot0 } else { None };
     if let Some(slot) = lit_slot {
         lit_total = gram.slot_total(slot) as i64;
         // Accel lists are already grouped by the tier of the first occurrence

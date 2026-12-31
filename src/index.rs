@@ -110,12 +110,13 @@ const G_EXT_OFF: u32 = 13;
 const G_EXT_DATA: u32 = 14;
 const G_QUAD_KEYS: u32 = 15;
 const G_QUAD_OFF: u32 = 16;
-const G_COUNT: u32 = 17;
+const G_BYTEK: u32 = 17;
+const G_COUNT: u32 = 18;
 const GRAM_BASE: u32 = 20; // name n-grams: 20..35
 const PY_GRAM_BASE: u32 = 40; // pinyin n-grams: 40..55
 
-const MAGIC: &[u8; 8] = b"MEIDX8\0\0";
-const VERSION: u32 = 8;
+const MAGIC: &[u8; 8] = b"MEIDX10\0";
+const VERSION: u32 = 10;
 const TABLE_HEADER: usize = 128;
 const SECTION_REC: usize = 24;
 
@@ -531,6 +532,12 @@ impl BuiltIndex {
         }
 
         stage!("lc table");
+        // Per-name kind counts (feeds the accel slots' per-kind totals).
+        let mut kind_counts: Vec<u32> = vec![0; n_names * 4];
+        for e in &entries {
+            let k = (e.kind as usize).min(3);
+            kind_counts[e.name as usize * 4 + k] += 1;
+        }
         // N-gram indexes: names and pinyin initials share the builder.
         let gram = crate::ngram::build(
             &arena,
@@ -538,7 +545,9 @@ impl BuiltIndex {
             &rank,
             crate::ngram::RankMode::ByNameLen,
             None,
+            Some(&kind_counts),
         );
+        drop(kind_counts);
         stage!("name gram");
         let py_gram = crate::ngram::build(
             &py_arena,
@@ -546,6 +555,7 @@ impl BuiltIndex {
             &rank,
             crate::ngram::RankMode::ByIdDesc,
             Some((&arena, &arena_off)),
+            None,
         );
         stage!("py gram");
         if timing {
@@ -622,6 +632,7 @@ fn owned_gram_view(g: &GramData) -> GramView<'_> {
         quad_keys: &g.quad_keys,
         quad_off: &g.quad_off,
         accel: &g.accel,
+        bytek: &g.bytek,
         n_accel_slots: g.n_accel_slots as usize,
         byte_slot: &g.byte_slot,
         bi_slot: &g.bi_slot,
@@ -723,6 +734,7 @@ impl BuiltIndex {
             add(base + G_EXT_DATA, g.ext_data.len());
             add(base + G_QUAD_KEYS, g.quad_keys.len() * 4);
             add(base + G_QUAD_OFF, g.quad_off.len() * 4);
+            add(base + G_BYTEK, g.bytek.len());
         };
         add_gram(GRAM_BASE, &self.gram);
         add_gram(PY_GRAM_BASE, &self.py_gram);
@@ -838,6 +850,7 @@ impl BuiltIndex {
             emit(w, pos, at(G_EXT_DATA), &g.ext_data)?;
             emit(w, pos, at(G_QUAD_KEYS), u32_bytes(&g.quad_keys))?;
             emit(w, pos, at(G_QUAD_OFF), u32_bytes(&g.quad_off))?;
+            emit(w, pos, at(G_BYTEK), &g.bytek)?;
             Ok(())
         };
         emit_gram(&mut w, &mut pos, GRAM_BASE, &self.gram)?;
@@ -1006,6 +1019,7 @@ impl MappedIndex {
             quad_keys: self.u32s(base + G_QUAD_KEYS),
             quad_off: self.u32s(base + G_QUAD_OFF),
             accel,
+            bytek: self.sl(base + G_BYTEK),
             n_accel_slots: n_slots,
             byte_slot: self.u32s(base + G_BYTE_SLOT),
             bi_slot: self.u32s(base + G_BI_SLOT),

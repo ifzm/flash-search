@@ -74,10 +74,16 @@ impl FxHasher {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 pub const ACCEL_K: usize = 200;
-/// u64 total + u64 overlap + 3 tiers * K ids, all u32.
-/// `overlap` (pinyin slots only): base entries whose name matches the gram
-/// both literally and through pinyin; used to keep union totals exact.
-pub const SLOT_SIZE: usize = 16 + 3 * ACCEL_K * 4;
+/// Slot layout: u64 total + u64 overlap + [u64; 4] per-kind totals + 3 tiers
+/// of K ranked name ids (u32). `overlap` (pinyin slots only): base entries
+/// whose name matches the gram both literally and through pinyin, keeping
+/// union totals exact. Per-kind totals let `type:` filters read their count
+/// from the slot instead of enumerating postings.
+pub const SLOT_SIZE: usize = 16 + 32 + 3 * ACCEL_K * 4;
+/// Byte offset of the first tier inside a slot.
+const SLOT_TIERS_OFF: usize = 48;
+/// Single-byte kind-restricted answer tables: [256 bytes][4 kinds][3 tiers][K ids].
+pub const BYTEK_SIZE: usize = 256 * 4 * 3 * ACCEL_K * 4;
 
 /// How much better a candidate is for the per-tier top-K heaps.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,12 +206,25 @@ fn accel_id(key: u32) -> u32 {
 struct SlotAcc {
     total: u64,
     overlap: u64,
+    kind_total: [u64; 4],
     heaps: [BinaryHeap<u32>; 3],
 }
 
 #[inline]
-fn accel_push(slot: &mut SlotAcc, tier: u8, id: u32, len: u32, total_add: u64) {
+fn accel_push(
+    slot: &mut SlotAcc,
+    tier: u8,
+    id: u32,
+    len: u32,
+    total_add: u64,
+    kind_add: Option<&[u32; 4]>,
+) {
     slot.total += total_add;
+    if let Some(ka) = kind_add {
+        for k in 0..4 {
+            slot.kind_total[k] += ka[k] as u64;
+        }
+    }
     let hp = &mut slot.heaps[(tier as usize).min(2)];
     let key = accel_key(len, id);
     if hp.len() < ACCEL_K {
@@ -252,6 +271,8 @@ pub struct GramData {
     pub quad_keys: Vec<u32>,
     pub quad_off: Vec<u32>,
     pub accel: Vec<u8>,
+    /// Per-kind accel lists for single-byte grams (empty for the pinyin index).
+    pub bytek: Vec<u8>,
     pub n_accel_slots: u32,
     pub byte_slot: Vec<u32>,
     pub bi_slot: Vec<u32>,
@@ -274,6 +295,8 @@ struct LocalPass2 {
     quad_buf: FxMap<u32, Vec<u8>>,
     quad_fl: FxMap<u32, (u32, u32)>,
     slots: Vec<SlotAcc>,
+    /// [byte][kind * 3 + tier] heaps for single-byte kind queries.
+    bytek: Vec<[BinaryHeap<u32>; 12]>,
     ext_map: FxMap<Vec<u8>, u32>,
     ext_lists: Vec<Vec<u32>>,
 }
@@ -307,6 +330,7 @@ pub fn build(
     rank: &[u32],
     mode: RankMode,
     overlap_src: Option<(&[u8], &[u32])>,
+    kind_counts: Option<&[u32]>,
 ) -> GramData {
     let timing = std::env::var_os("ME_TIMING").is_some();
     let t0 = std::time::Instant::now();
@@ -322,9 +346,15 @@ pub fn build(
     }
     let n_names = arena_off.len() - 1;
     let threads = if n_names >= 50_000 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        std::env::var("ME_NGRAM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
             .clamp(1, 8)
     } else {
         1
@@ -484,8 +514,12 @@ pub fn build(
                         .map(|_| SlotAcc {
                             total: 0,
                             overlap: 0,
+                            kind_total: [0; 4],
                             heaps: [BinaryHeap::new(), BinaryHeap::new(), BinaryHeap::new()],
                         })
+                        .collect(),
+                    bytek: (0..256)
+                        .map(|_| std::array::from_fn(|_| BinaryHeap::new()))
                         .collect(),
                     ext_map: FxMap::default(),
                     ext_lists: Vec::new(),
@@ -497,6 +531,10 @@ pub fn build(
                     let id = i as u32;
                     let len = arena_off[i + 1] - arena_off[i] - 1;
                     let bc = (rank[i + 1] - rank[i]) as u64;
+                    let kind_add: Option<[u32; 4]> = kind_counts.map(|kc| {
+                        let o = i * 4;
+                        [kc[o], kc[o + 1], kc[o + 2], kc[o + 3]]
+                    });
                     let key_len = match mode {
                         RankMode::ByNameLen => len,
                         RankMode::ByIdDesc => 0,
@@ -508,12 +546,29 @@ pub fn build(
 
                     grams_of(bytes, 1, &mut tmp, &mut g);
                     for &(k, tier) in &g {
-                        let s = byte_slot_r[(k & 0xFF) as usize];
+                        let b = (k & 0xFF) as usize;
+                        let s = byte_slot_r[b];
                         if s != 0 {
                             let slot = &mut l.slots[(s - 1) as usize];
-                            accel_push(slot, tier, id, key_len, bc);
-                            if ov.is_some() && contains_sub(literal_name, &[(k & 0xFF) as u8]) {
+                            accel_push(slot, tier, id, key_len, bc, kind_add.as_ref());
+                            if ov.is_some() && contains_sub(literal_name, &[b as u8]) {
                                 slot.overlap += bc;
+                            }
+                            if let Some(ka) = &kind_add {
+                                let key = accel_key(key_len, id);
+                                for kd in 0..4usize {
+                                    if ka[kd] > 0 {
+                                        let hp = &mut l.bytek[b][kd * 3 + (tier as usize).min(2)];
+                                        if hp.len() < ACCEL_K {
+                                            hp.push(key);
+                                        } else if let Some(&worst) = hp.peek() {
+                                            if key < worst {
+                                                hp.pop();
+                                                hp.push(key);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -523,7 +578,7 @@ pub fn build(
                         let s = bi_slot_r[kk];
                         if s != 0 {
                             let slot = &mut l.slots[(s - 1) as usize];
-                            accel_push(slot, tier, id, key_len, bc);
+                            accel_push(slot, tier, id, key_len, bc, kind_add.as_ref());
                             if ov.is_some()
                                 && contains_sub(literal_name, &[(kk >> 8) as u8, kk as u8])
                             {
@@ -541,7 +596,7 @@ pub fn build(
                     for &(k, tier) in &g {
                         if let Some(&s) = tri_slot_r.get(&k) {
                             let slot = &mut l.slots[s as usize];
-                            accel_push(slot, tier, id, key_len, bc);
+                            accel_push(slot, tier, id, key_len, bc, kind_add.as_ref());
                             if ov.is_some()
                                 && contains_sub(
                                     literal_name,
@@ -564,7 +619,7 @@ pub fn build(
                     for &(k, tier) in &g {
                         if let Some(&s) = quad_slot_r.get(&k) {
                             let slot = &mut l.slots[s as usize];
-                            accel_push(slot, tier, id, key_len, bc);
+                            accel_push(slot, tier, id, key_len, bc, kind_add.as_ref());
                             if ov.is_some()
                                 && contains_sub(
                                     literal_name,
@@ -602,23 +657,33 @@ pub fn build(
     stage!("pass2");
 
     // ---- merge accel slots ------------------------------------------------
+    let mut locals = locals;
     let mut slots_totals: Vec<u64> = vec![0; n_slots_us];
     let mut slots_overlap: Vec<u64> = vec![0; n_slots_us];
+    let mut slots_kind: Vec<[u64; 4]> = vec![[0; 4]; n_slots_us];
     for l in &locals {
         for s in 0..n_slots_us {
             slots_totals[s] += l.slots[s].total;
             slots_overlap[s] += l.slots[s].overlap;
+            for k in 0..4 {
+                slots_kind[s][k] += l.slots[s].kind_total[k];
+            }
         }
     }
     let mut accel: Vec<u8> = Vec::with_capacity(n_slots_us * SLOT_SIZE);
     for s in 0..n_slots_us {
         accel.extend_from_slice(&slots_totals[s].to_le_bytes());
         accel.extend_from_slice(&slots_overlap[s].to_le_bytes());
+        for k in 0..4 {
+            accel.extend_from_slice(&slots_kind[s][k].to_le_bytes());
+        }
         for tier in 0..3 {
             let mut hp: BinaryHeap<u32> = BinaryHeap::with_capacity(ACCEL_K + 8);
-            for l in &locals {
-                // heaps hold at most ACCEL_K keys each; re-pack into global top-K
-                for &key in l.slots[s].heaps[tier].iter() {
+            for l in locals.iter_mut() {
+                // take the per-thread heap out so its memory is released right
+                // away while the global slot is being built
+                let shard = std::mem::take(&mut l.slots[s].heaps[tier]);
+                for &key in shard.iter() {
                     if hp.len() < ACCEL_K {
                         hp.push(key);
                     } else if let Some(&worst) = hp.peek() {
@@ -642,8 +707,45 @@ pub fn build(
     }
     stage!("accel-fin");
 
+    // ---- merge per-kind single-byte tables -------------------------------
+    let mut bytek: Vec<u8> = Vec::new();
+    let has_bytek = kind_counts.is_some();
+    if has_bytek {
+        bytek = vec![0u8; BYTEK_SIZE];
+        for b in 0..256usize {
+            for kd in 0..4usize {
+                for tier in 0..3usize {
+                    let mut hp: BinaryHeap<u32> = BinaryHeap::with_capacity(ACCEL_K + 8);
+                    for l in locals.iter_mut() {
+                        let shard = std::mem::take(&mut l.bytek[b][kd * 3 + tier]);
+                        for &key in shard.iter() {
+                            if hp.len() < ACCEL_K {
+                                hp.push(key);
+                            } else if let Some(&worst) = hp.peek() {
+                                if key < worst {
+                                    hp.pop();
+                                    hp.push(key);
+                                }
+                            }
+                        }
+                    }
+                    let cands = hp.into_sorted_vec();
+                    let base = ((b * 4 + kd) * 3 + tier) * ACCEL_K * 4;
+                    for j in 0..ACCEL_K {
+                        let v = if j < cands.len() {
+                            accel_id(cands[j])
+                        } else {
+                            u32::MAX
+                        };
+                        bytek[base + j * 4..base + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    stage!("bytek-fin");
+
     // ---- merge postings (first varint rewritten per chunk) ----------------
-    let mut locals = locals;
     let mut gram_off: Vec<u32> = Vec::with_capacity(65537);
     let mut gram_data: Vec<u8> = Vec::new();
     gram_off.push(0);
@@ -771,6 +873,7 @@ pub fn build(
         quad_keys,
         quad_off,
         accel,
+        bytek,
         n_accel_slots: n_slots,
         byte_slot,
         bi_slot,
@@ -798,6 +901,8 @@ pub struct GramView<'a> {
     pub quad_keys: &'a [u32],
     pub quad_off: &'a [u32],
     pub accel: &'a [u8],
+    /// [byte][kind][tier] ranked ids; empty for the pinyin index.
+    pub bytek: &'a [u8],
     pub n_accel_slots: usize,
     pub byte_slot: &'a [u32],
     pub bi_slot: &'a [u32],
@@ -831,11 +936,28 @@ impl<'a> GramView<'a> {
         u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])
     }
 
+    /// Base entries of `kind` matched by the gram.
+    #[inline]
+    pub fn slot_kind_total(&self, slot: usize, kind: u8) -> u64 {
+        let b = self.slot_bytes(slot);
+        let o = 16 + (kind as usize).min(3) * 8;
+        u64::from_le_bytes([
+            b[o],
+            b[o + 1],
+            b[o + 2],
+            b[o + 3],
+            b[o + 4],
+            b[o + 5],
+            b[o + 6],
+            b[o + 7],
+        ])
+    }
+
     /// Ranked ids for `tier` of `slot`, up to `ACCEL_K`, without padding.
     #[inline]
     pub fn slot_tier_ids(&self, slot: usize, tier: usize, out: &mut Vec<u32>) {
         let b = self.slot_bytes(slot);
-        let o = 16 + tier * ACCEL_K * 4;
+        let o = SLOT_TIERS_OFF + tier * ACCEL_K * 4;
         for j in 0..ACCEL_K {
             let p = o + j * 4;
             let v = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
@@ -844,6 +966,29 @@ impl<'a> GramView<'a> {
             }
             out.push(v);
         }
+    }
+
+    /// Kind-restricted ranked ids for a single-byte term (`None` when the
+    /// index has no per-kind tables, e.g. the pinyin gram index).
+    pub fn bytek_tier_ids(&self, byte: u8, kind: u8, tier: usize, out: &mut Vec<u32>) -> bool {
+        if self.bytek.len() < BYTEK_SIZE {
+            return false;
+        }
+        let base = ((byte as usize * 4 + (kind as usize & 3)) * 3 + tier.min(2)) * ACCEL_K * 4;
+        for j in 0..ACCEL_K {
+            let p = base + j * 4;
+            let v = u32::from_le_bytes([
+                self.bytek[p],
+                self.bytek[p + 1],
+                self.bytek[p + 2],
+                self.bytek[p + 3],
+            ]);
+            if v == u32::MAX {
+                break;
+            }
+            out.push(v);
+        }
+        true
     }
 
     /// Accel slot for a lowercased term of 1..=4 bytes, if it is a frequent

@@ -558,6 +558,8 @@ fn cmd_diffquery(args: &[String]) {
         "type:dir package.json", "type:dir 截图", "type:dir 报告", "type:file png", "type:dir readme.txt",
         "in:/opt/homebrew/Cellar", "in:/opt/homebrew/Cellar ext:json", "in:/usr/share type:dir",
         "in:/usr/share readme", "in:/private/var/log", "in:/Users/ifzm/.cargo/registry type:dir",
+        "type:file a", "type:file diffonly", "type:dir 审计", "type:dir sj", "type:file 截图",
+        "type:link lib", "type:dir e", "type:dir r",
     ];
     let mut queries: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
     let mut seed: u64 = 0x1234_5678_9abc_def0;
