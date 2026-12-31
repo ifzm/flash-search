@@ -739,7 +739,7 @@ fn cmd_qstat(args: &[String]) {
         let t: Vec<u8> = term.bytes().map(|b| b.to_ascii_lowercase()).collect();
         println!("term {:?} len {} alpha={}", term, t.len(), t.iter().all(|b| b.is_ascii_lowercase()));
         let g = &base.gram;
-        let slot = if t.len() <= 6 { g.slot_for_term(&t) } else { None };
+        let slot = if t.len() <= 12 { g.slot_for_term(&t) } else { None };
         println!("  lit_slot={:?} byte_slot={} bi_slot={}", slot, g.byte_slot[t[0] as usize], if t.len() >= 2 { g.bi_slot[((t[0] as usize) << 8) | t[1] as usize] } else { 0 });
         if t.len() >= 3 {
             for w in t.windows(3) {

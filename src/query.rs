@@ -568,6 +568,7 @@ fn overlay_scope_pairs(
     index: &LiveIndex<'_>,
     scope: &InScope,
     ext: Option<&[Vec<u8>]>,
+    kind: Option<u8>,
 ) -> Option<Vec<(u64, u32)>> {
     let base = index.base;
     let bn = index.ov.base_n_entries;
@@ -584,6 +585,11 @@ fn overlay_scope_pairs(
         let name = index.name_bytes(e.name);
         if let Some(exts) = ext {
             if !ext_matches(name, exts) {
+                continue;
+            }
+        }
+        if let Some(k) = kind {
+            if e.kind != k {
                 continue;
             }
         }
@@ -652,6 +658,7 @@ fn fast_in_browse(
     ip: &str,
     limit: usize,
     t0: Instant,
+    kind: Option<u8>,
 ) -> Option<SearchResult> {
     let base = index.base;
     let scope = in_scope_of(&base, dir, ip)?;
@@ -669,16 +676,36 @@ fn fast_in_browse(
     if scope_size <= 20_000 {
         return None;
     }
-    let ov_pairs = overlay_scope_pairs(index, &scope, None)?;
+    let ov_pairs = overlay_scope_pairs(index, &scope, None, kind)?;
 
-    let mut total: i64 = match dir {
-        Some(d) => base.sub_count[d as usize] as i64,
-        None => {
+    let mut total: i64 = match (dir, kind) {
+        (Some(d), None) => base.sub_count[d as usize] as i64,
+        (Some(d), Some(k)) => {
+            let doc = base.dir_ord[d as usize];
+            if doc == u32::MAX {
+                0
+            } else {
+                base.subk[doc as usize * 4 + (k as usize).min(3)] as i64
+            }
+        }
+        (None, kind) => {
             let r = scope.root?;
             let mut s = 0i64;
             for &eid in base.base_children(NO_PARENT) {
-                if base.entries[eid as usize].root == r {
-                    s += base.sub_count[eid as usize] as i64;
+                let e = &base.entries[eid as usize];
+                if e.root != r {
+                    continue;
+                }
+                match kind {
+                    None => s += base.sub_count[eid as usize] as i64,
+                    Some(k) => {
+                        if e.kind == KIND_DIR {
+                            let doc = base.dir_ord[eid as usize];
+                            s += base.subk[doc as usize * 4 + (k as usize).min(3)] as i64;
+                        } else if e.kind == k {
+                            s += 1;
+                        }
+                    }
                 }
             }
             s
@@ -686,15 +713,21 @@ fn fast_in_browse(
     };
     if index.ov.deleted_base.iter().any(|&w| w != 0) {
         for eid in index.ov.iter_deleted_base() {
-            if scope.contains(&base, eid) {
-                total -= 1;
+            if !scope.contains(&base, eid) {
+                continue;
             }
+            if let Some(k) = kind {
+                if base.entries[eid as usize].kind != k {
+                    continue;
+                }
+            }
+            total -= 1;
         }
     }
     total += ov_pairs.len() as i64;
 
     let mut res = SearchResult::default();
-    const MAX_NAMES: usize = 60_000;
+    let max_names = if kind.is_some() { 200_000 } else { 60_000 };
     const MAX_ENTRIES: usize = 2_000_000;
     let mut names_checked = 0usize;
     let mut entries_checked = 0usize;
@@ -703,29 +736,49 @@ fn fast_in_browse(
         if base_hits.len() >= limit {
             break;
         }
-        if names_checked >= MAX_NAMES || entries_checked >= MAX_ENTRIES {
+        if names_checked >= max_names || entries_checked >= MAX_ENTRIES {
             return None;
         }
         names_checked += 1;
         let name = base.name_bytes(nid);
         let score = 64u32.saturating_sub(name.len() as u32);
         let key = pack_key(score, name.len(), nid);
-        for &eid in base.entries_for_name(nid) {
-            entries_checked += 1;
-            if entries_checked >= MAX_ENTRIES {
-                return None;
+        match kind {
+            None => {
+                for &eid in base.entries_for_name(nid) {
+                    entries_checked += 1;
+                    if entries_checked >= MAX_ENTRIES {
+                        return None;
+                    }
+                    if index.ov.is_deleted(eid) || !scope.contains(&base, eid) {
+                        continue;
+                    }
+                    base_hits.push((key, eid));
+                    if base_hits.len() >= limit {
+                        break 'outer;
+                    }
+                }
             }
-            if index.ov.is_deleted(eid) || !scope.contains(&base, eid) {
-                continue;
-            }
-            base_hits.push((key, eid));
-            if base_hits.len() >= limit {
-                break 'outer;
+            Some(k) => {
+                for &eid in base.kind_entries(nid, k) {
+                    entries_checked += 1;
+                    if entries_checked >= MAX_ENTRIES {
+                        return None;
+                    }
+                    if index.ov.is_deleted(eid) || !scope.contains(&base, eid) {
+                        continue;
+                    }
+                    base_hits.push((key, eid));
+                    if base_hits.len() >= limit {
+                        break 'outer;
+                    }
+                }
             }
         }
     }
     emit_in_hits(index, &base_hits, ov_pairs, limit, &mut res);
     res.total = total.max(0) as u64;
+    res.names_matched = res.total;
     res.names_scanned = names_checked as u64;
     res.took_ns = t0.elapsed().as_nanos();
     Some(res)
@@ -741,10 +794,11 @@ fn fast_in_ext(
     q: &Query,
     limit: usize,
     t0: Instant,
+    kind: Option<u8>,
 ) -> Option<SearchResult> {
     let base = index.base;
     let scope = in_scope_of(&base, dir, ip)?;
-    let ov_pairs = overlay_scope_pairs(index, &scope, Some(&q.exts))?;
+    let ov_pairs = overlay_scope_pairs(index, &scope, Some(&q.exts), kind)?;
     let mut ids: Vec<u32> = Vec::new();
     let mut tmp: Vec<u32> = Vec::new();
     for e in &q.exts {
@@ -762,7 +816,11 @@ fn fast_in_ext(
         let name = base.name_bytes(nid);
         let score = 64u32.saturating_sub(name.len() as u32);
         let key = pack_key(score, name.len(), nid);
-        for &eid in base.entries_for_name(nid) {
+        let eids: &[u32] = match kind {
+            Some(k) => base.kind_entries(nid, k),
+            None => base.entries_for_name(nid),
+        };
+        for &eid in eids {
             entries_checked += 1;
             if entries_checked >= MAX_ENTRIES {
                 return None;
@@ -801,6 +859,7 @@ fn fast_in_ext(
         res.hits = merged.hits;
     }
     res.total = total.max(0) as u64;
+    res.names_matched = res.total;
     res.took_ns = t0.elapsed().as_nanos();
     Some(res)
 }
@@ -821,12 +880,14 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                 // ME_NO_IN_FAST forces the reference streaming walk (used by
                 // the differential test of the in: fast paths).
                 let allow_fast = !std::env::var_os("ME_NO_IN_FAST").is_some();
-                if allow_fast && q.kind.is_none() {
+                if allow_fast {
                     if q.exts.is_empty() {
-                        if let Some(r) = fast_in_browse(index, dir_opt, ip, limit, t0) {
+                        if let Some(r) = fast_in_browse(index, dir_opt, ip, limit, t0, q.kind) {
                             return r;
                         }
-                    } else if let Some(r) = fast_in_ext(index, dir_opt, ip, q, limit, t0) {
+                    } else if let Some(r) =
+                        fast_in_ext(index, dir_opt, ip, q, limit, t0, q.kind)
+                    {
                         return r;
                     }
                 }
@@ -1442,7 +1503,7 @@ fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<
         // Pinyin participates only in unfiltered single-term queries, matching
         // the legacy engine.
         let tl = t.text.len();
-        if tl <= 6 {
+        if tl <= 12 {
             if let Some(slot) = index.base.gram.slot_for_term(&t.text) {
                 if let Some(r) = try_kind_accel(index, &t.text, kind, limit, slot) {
                     return Some(r);
@@ -1640,7 +1701,7 @@ fn search_single_term(
     let mut lit_all: Option<Vec<u32>> = None;
 
     // ---- literal matches in the base index -------------------------------
-    let slot0 = if tl <= 6 { gram.slot_for_term(term) } else { None };
+    let slot0 = if tl <= 12 { gram.slot_for_term(term) } else { None };
     // Kind-filtered queries reaching this point use the posting path, which
     // must be complete for exact per-kind totals (no accel shortcut here).
     let lit_slot = if kind_only.is_none() { slot0 } else { None };

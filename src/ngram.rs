@@ -64,6 +64,11 @@ impl Hasher for FxHasher {
     fn write_u64(&mut self, v: u64) {
         self.add(v);
     }
+    #[inline]
+    fn write_u128(&mut self, v: u128) {
+        self.add(v as u64);
+        self.add((v >> 64) as u64);
+    }
 }
 impl FxHasher {
     #[inline]
@@ -97,8 +102,10 @@ pub enum RankMode {
 const NB_ACCEL: usize = 2048;
 const NT_ACCEL: usize = 4096;
 const NQ_ACCEL: usize = 2048;
-const NL5_ACCEL: usize = 2048;
-const NL6_ACCEL: usize = 2048;
+/// Long-term accelerator slots cover terms of length 5..=12 bytes.
+pub const LONG_LENS: usize = 8;
+/// Capacity of the long-term accelerator slot per length.
+const LONG_CAPS: [usize; LONG_LENS] = [1024, 1024, 384, 384, 384, 384, 384, 384];
 /// A 4-gram can only be frequent when both of its trigrams are; this keeps the
 /// 4-gram counting map small.
 const QUAD_MIN_TRI_COUNT: u32 = 512;
@@ -272,11 +279,9 @@ pub struct GramData {
     pub tri_off: Vec<u32>,
     pub quad_keys: Vec<u32>,
     pub quad_off: Vec<u32>,
-    /// Frequent 5/6-byte grams: sorted big-endian keys plus their accel slot.
-    pub long5_keys: Vec<u64>,
-    pub long5_slots: Vec<u32>,
-    pub long6_keys: Vec<u64>,
-    pub long6_slots: Vec<u32>,
+    /// Frequent 5..=12-byte grams: per-length sorted big-endian keys and slots.
+    pub long_keys: Vec<Vec<u128>>,
+    pub long_slots: Vec<Vec<u32>>,
     pub accel: Vec<u8>,
     /// Per-kind accel lists for single-byte grams (empty for the pinyin index).
     pub bytek: Vec<u8>,
@@ -495,54 +500,64 @@ pub fn build(
         quad_slot_map.insert(k, n_slots);
         n_slots += 1;
     }
-    // ---- pass 1c (parallel): gated 5/6-gram counts ------------------------
+    // ---- pass 1c (parallel): gated 5..12-byte gram counts -----------------
     // A long gram can only be among the most frequent ones if every 4-gram
-    // window inside it is itself among the hottest 4-grams (an accel quad).
-    // That keeps the candidate space tiny (no extra memory blow-up).
-    let p1c: Vec<FxMap<u64, u32>> = std::thread::scope(|sc| {
+    // window inside it is itself a hot 4-gram (an accel quad). That keeps the
+    // candidate space tiny (no memory blow-up).
+    let p1c: Vec<Vec<FxMap<u128, u32>>> = std::thread::scope(|sc| {
         let mut hs = Vec::with_capacity(threads);
         let qc = &quad_slot_map;
         for t in 0..threads {
             let lo = t * chunk_sz;
             let hi = (lo + chunk_sz).min(n_names);
             hs.push(sc.spawn(move || {
-                let mut out: FxMap<u64, u32> = FxMap::default();
-                let mut tk: Vec<u64> = Vec::with_capacity(64);
+                let mut out: Vec<FxMap<u128, u32>> = (0..LONG_LENS).map(|_| FxMap::default()).collect();
+                let mut tk: Vec<u128> = Vec::with_capacity(64);
+                // run[pos] = number of consecutive hot 4-grams starting at pos.
+                // One pass per name gives every window's gate in O(1).
+                let mut run: Vec<u16> = Vec::with_capacity(128);
                 for i in lo..hi {
                     let bytes = name_of(arena, arena_off, i);
-                    tk.clear();
-                    for n in 5..=6usize {
-                        if bytes.len() < n {
-                            continue;
+                    let l = bytes.len();
+                    if l < 5 {
+                        continue;
+                    }
+                    let nq = l - 3;
+                    run.clear();
+                    run.resize(nq + 1, 0);
+                    for pos in (0..nq).rev() {
+                        let q = u32::from_be_bytes([
+                            bytes[pos],
+                            bytes[pos + 1],
+                            bytes[pos + 2],
+                            bytes[pos + 3],
+                        ]);
+                        run[pos] = if qc.contains_key(&q) { run[pos + 1] + 1 } else { 0 };
+                    }
+                    for li in 0..LONG_LENS {
+                        let n = 5 + li;
+                        if l < n {
+                            break;
                         }
-                        for pos in 0..=(bytes.len() - n) {
-                            let mut ok = true;
-                            for q in 0..=(n - 4) {
-                                let q4 = u32::from_be_bytes([
-                                    bytes[pos + q],
-                                    bytes[pos + q + 1],
-                                    bytes[pos + q + 2],
-                                    bytes[pos + q + 3],
-                                ]);
-                                if !qc.contains_key(&q4) {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if !ok {
+                        let need = (n - 3) as u16;
+                        tk.clear();
+                        for pos in 0..=(l - n) {
+                            if run[pos] < need {
                                 continue;
                             }
-                            let mut k = 0u64;
+                            let mut k: u128 = 0;
                             for j in 0..n {
-                                k = (k << 8) | bytes[pos + j] as u64;
+                                k = (k << 8) | bytes[pos + j] as u128;
                             }
-                            tk.push(((n as u64) << 56) | k);
+                            tk.push(k);
                         }
-                    }
-                    tk.sort_unstable();
-                    tk.dedup();
-                    for &key in &tk {
-                        *out.entry(key).or_insert(0) += 1;
+                        if tk.len() > 1 {
+                            tk.sort_unstable();
+                            tk.dedup();
+                        }
+                        for &key in &tk {
+                            *out[li].entry(key).or_insert(0) += 1;
+                        }
                     }
                 }
                 out
@@ -550,39 +565,34 @@ pub fn build(
         }
         hs.into_iter().map(|h| h.join().expect("ngram pass1c")).collect()
     });
-    let mut long_count: FxMap<u64, u32> = FxMap::default();
-    for m in p1c {
-        for (k, v) in m {
-            *long_count.entry(k).or_insert(0) += v;
+    let mut long_count: Vec<FxMap<u128, u32>> = (0..LONG_LENS).map(|_| FxMap::default()).collect();
+    for maps in p1c {
+        for (li, m) in maps.into_iter().enumerate() {
+            for (k, v) in m {
+                *long_count[li].entry(k).or_insert(0) += v;
+            }
         }
     }
-
-    let mut l5: Vec<(u32, u64)> = long_count
-        .iter()
-        .filter(|(&k, _)| (k >> 56) == 5)
-        .map(|(&k, &c)| (c, k & 0x00FF_FFFF_FFFF_FFFF))
-        .collect();
-    l5.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    l5.truncate(NL5_ACCEL);
-    let mut l6: Vec<(u32, u64)> = long_count
-        .iter()
-        .filter(|(&k, _)| (k >> 56) == 6)
-        .map(|(&k, &c)| (c, k & 0x0000_FFFF_FFFF_FFFF))
-        .collect();
-    l6.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    l6.truncate(NL6_ACCEL);
+    if std::env::var_os("ME_TIMING").is_some() {
+        let tot: usize = long_count.iter().map(|m| m.len()).sum();
+        eprintln!("[ngram] long_count keys={} per-len={:?} t={:.2}s", tot, long_count.iter().map(|m| m.len()).collect::<Vec<_>>(), t0.elapsed().as_secs_f64());
+    }
+    let mut long_slot_maps: Vec<FxMap<u128, u32>> =
+        (0..LONG_LENS).map(|_| FxMap::default()).collect();
+    for li in 0..LONG_LENS {
+        let mut v: Vec<(u32, u128)> = long_count[li]
+            .iter()
+            .map(|(&k, &c)| (c, k))
+            .collect();
+        v.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        v.truncate(LONG_CAPS[li]);
+        for &(_, k) in &v {
+            long_slot_maps[li].insert(k, n_slots);
+            n_slots += 1;
+        }
+    }
     drop(long_count);
 
-    let mut long5_slot_map: FxMap<u64, u32> = FxMap::default();
-    for &(_, k) in &l5 {
-        long5_slot_map.insert(k, n_slots);
-        n_slots += 1;
-    }
-    let mut long6_slot_map: FxMap<u64, u32> = FxMap::default();
-    for &(_, k) in &l6 {
-        long6_slot_map.insert(k, n_slots);
-        n_slots += 1;
-    }
     let n_slots_us = n_slots as usize;
 
     // ---- pass 2 (parallel): postings + accel heaps ------------------------
@@ -592,8 +602,7 @@ pub fn build(
         let bi_slot_r = &bi_slot;
         let tri_slot_r = &tri_slot_map;
         let quad_slot_r = &quad_slot_map;
-        let long5_r = &long5_slot_map;
-        let long6_r = &long6_slot_map;
+        let long_r = &long_slot_maps;
         let ov = overlap_src;
         for t in 0..threads {
             let lo = t * chunk_sz;
@@ -736,22 +745,30 @@ pub fn build(
                             }
                         }
                     }
-                    // 5/6-byte frequent grams (only those present in the
-                    // gated long maps): first occurrence decides the tier.
-                    if bytes.len() >= 5 && (!long5_r.is_empty() || !long6_r.is_empty()) {
+                    // Frequent 5..=12-byte grams: first occurrence decides the
+                    // tier; the first 4-gram gate rejects almost all windows.
+                    if bytes.len() >= 5 {
                         seen_long.clear();
-                        for n in 5..=6usize {
-                            if bytes.len() < n {
-                                continue;
-                            }
-                            let map = if n == 5 { long5_r } else { long6_r };
+                        let n_lim = bytes.len().min(4 + LONG_LENS);
+                        for n in 5..=n_lim {
+                            let li = n - 5;
+                            let map = &long_r[li];
                             if map.is_empty() {
                                 continue;
                             }
                             for pos in 0..=(bytes.len() - n) {
-                                let mut k = 0u64;
+                                let q0 = u32::from_be_bytes([
+                                    bytes[pos],
+                                    bytes[pos + 1],
+                                    bytes[pos + 2],
+                                    bytes[pos + 3],
+                                ]);
+                                if !quad_slot_r.contains_key(&q0) {
+                                    continue;
+                                }
+                                let mut k: u128 = 0;
                                 for j in 0..n {
-                                    k = (k << 8) | bytes[pos + j] as u64;
+                                    k = (k << 8) | bytes[pos + j] as u128;
                                 }
                                 if let Some(&s) = map.get(&k) {
                                     if seen_long.contains(&s) {
@@ -997,20 +1014,23 @@ pub fn build(
     quad_slot_keys.sort_unstable();
     let quad_slot: Vec<u32> = quad_slot_keys.iter().map(|k| quad_slot_map[k]).collect();
 
-    let mut long5_keys: Vec<u64> = long5_slot_map.keys().copied().collect();
-    long5_keys.sort_unstable();
-    let long5_slots: Vec<u32> = long5_keys.iter().map(|k| long5_slot_map[k]).collect();
-    let mut long6_keys: Vec<u64> = long6_slot_map.keys().copied().collect();
-    long6_keys.sort_unstable();
-    let long6_slots: Vec<u32> = long6_keys.iter().map(|k| long6_slot_map[k]).collect();
+    let mut long_keys: Vec<Vec<u128>> = Vec::with_capacity(LONG_LENS);
+    let mut long_slots: Vec<Vec<u32>> = Vec::with_capacity(LONG_LENS);
+    for li in 0..LONG_LENS {
+        let mut keys: Vec<u128> = long_slot_maps[li].keys().copied().collect();
+        keys.sort_unstable();
+        let slots: Vec<u32> = keys.iter().map(|k| long_slot_maps[li][k]).collect();
+        long_keys.push(keys);
+        long_slots.push(slots);
+    }
+    let long_slot_count: usize = long_slots.iter().map(|v| v.len()).sum();
 
     if timing {
         eprintln!(
-            "[ngram] total {:.2}s (threads={}) l5={} l6={}",
+            "[ngram] total {:.2}s (threads={}) long_slots={}",
             t0.elapsed().as_secs_f64(),
             threads,
-            long5_keys.len(),
-            long6_keys.len()
+            long_slot_count
         );
     }
     GramData {
@@ -1020,10 +1040,8 @@ pub fn build(
         tri_off,
         quad_keys,
         quad_off,
-        long5_keys,
-        long5_slots,
-        long6_keys,
-        long6_slots,
+        long_keys,
+        long_slots,
         accel,
         bytek,
         n_accel_slots: n_slots,
@@ -1052,10 +1070,8 @@ pub struct GramView<'a> {
     pub tri_off: &'a [u32],
     pub quad_keys: &'a [u32],
     pub quad_off: &'a [u32],
-    pub long5_keys: &'a [u64],
-    pub long5_slots: &'a [u32],
-    pub long6_keys: &'a [u64],
-    pub long6_slots: &'a [u32],
+    pub long_keys: [&'a [u128]; LONG_LENS],
+    pub long_slots: [&'a [u32]; LONG_LENS],
     pub accel: &'a [u8],
     /// [byte][kind][tier] ranked ids; empty for the pinyin index.
     pub bytek: &'a [u8],
@@ -1182,17 +1198,16 @@ impl<'a> GramView<'a> {
                     .ok()
                     .map(|i| self.quad_slot[i] as usize)
             }
-            5 | 6 => {
-                let mut k = 0u64;
+            5..=12 => {
+                let li = term.len() - 5;
+                let mut k: u128 = 0;
                 for &b in term {
-                    k = (k << 8) | b as u64;
+                    k = (k << 8) | b as u128;
                 }
-                let (keys, slots) = if term.len() == 5 {
-                    (self.long5_keys, self.long5_slots)
-                } else {
-                    (self.long6_keys, self.long6_slots)
-                };
-                keys.binary_search(&k).ok().map(|i| slots[i] as usize)
+                self.long_keys[li]
+                    .binary_search(&k)
+                    .ok()
+                    .map(|i| self.long_slots[li][i] as usize)
             }
             _ => None,
         }

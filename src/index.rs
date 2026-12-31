@@ -94,6 +94,8 @@ const S_K_IDS: u32 = 17;
 const S_SUB: u32 = 18;
 const S_ORD: u32 = 19;
 const S_LEN_SORTED: u32 = 20;
+const S_DIR_ORD: u32 = 21;
+const S_SUBK: u32 = 22;
 
 // Gram section ids: group base + offset inside the group.
 const G_GRAM_OFF: u32 = 0;
@@ -114,16 +116,13 @@ const G_EXT_DATA: u32 = 14;
 const G_QUAD_KEYS: u32 = 15;
 const G_QUAD_OFF: u32 = 16;
 const G_BYTEK: u32 = 17;
-const G_LONG5_KEYS: u32 = 18;
-const G_LONG5_SLOTS: u32 = 19;
-const G_LONG6_KEYS: u32 = 20;
-const G_LONG6_SLOTS: u32 = 21;
-const G_COUNT: u32 = 22;
-const GRAM_BASE: u32 = 32; // name n-grams: 32..
-const PY_GRAM_BASE: u32 = 64; // pinyin n-grams: 64..
+const G_LONG_SEC_BASE: u32 = 18; // 2 sections per long length: keys(u128), slots(u32)
+const G_COUNT: u32 = G_LONG_SEC_BASE + 2 * crate::ngram::LONG_LENS as u32;
+const GRAM_BASE: u32 = 128; // name n-grams group: 128..
+const PY_GRAM_BASE: u32 = 256; // pinyin n-grams group: 256..
 
-const MAGIC: &[u8; 8] = b"MEIDX11\0";
-const VERSION: u32 = 11;
+const MAGIC: &[u8; 8] = b"MEIDX12\0";
+const VERSION: u32 = 12;
 const TABLE_HEADER: usize = 128;
 const SECTION_REC: usize = 24;
 
@@ -179,6 +178,10 @@ pub struct IndexView<'a> {
     /// Name ids sorted by (length asc, id desc) — the rank order for
     /// term-less queries.
     pub len_sorted: &'a [u32],
+    /// Entry id -> directory ordinal (u32::MAX for non-directories).
+    pub dir_ord: &'a [u32],
+    /// Per directory ordinal, subtree entry counts of each kind (4 per dir).
+    pub subk: &'a [u32],
     pub py_arena: &'a [u8],
     pub py_off: &'a [u32],
     pub names_blob: &'a [u8],
@@ -240,7 +243,15 @@ impl<'a> IndexView<'a> {
     #[inline]
     pub fn base_children(&self, pid: u32) -> &'a [u32] {
         let n = self.entries.len();
-        let g = if pid == NO_PARENT { n } else { pid as usize };
+        let g = if pid == NO_PARENT {
+            n
+        } else if (pid as usize) < n {
+            pid as usize
+        } else {
+            // Overlay entry ids start at `n` and have no base CSR slot
+            // (`n` itself is reserved for the NO_PARENT group).
+            return &[];
+        };
         if g + 1 >= self.child_rank.len() {
             return &[];
         }
@@ -381,6 +392,8 @@ pub struct BuiltIndex {
     pub sub_count: Vec<u32>,
     pub ord: Vec<u32>,
     pub len_sorted: Vec<u32>,
+    pub dir_ord: Vec<u32>,
+    pub subk: Vec<u32>,
     pub py_arena: Vec<u8>,
     pub py_off: Vec<u32>,
     pub names_blob: Vec<u8>,
@@ -407,7 +420,9 @@ impl BuiltIndex {
             ($name:expr) => {
                 if timing {
                     let now = std::time::Instant::now();
-                    eprintln!("[timing] {:>12}: {:>7.2}s", $name, now.duration_since(t_last).as_secs_f64());
+                    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+                    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru); }
+                    eprintln!("[timing] {:>12}: {:>7.2}s  maxrss={}MB", $name, now.duration_since(t_last).as_secs_f64(), ru.ru_maxrss / (1024 * 1024));
                     t_last = now;
                 }
             };
@@ -546,6 +561,43 @@ impl BuiltIndex {
                 }
             }
         }
+        // Directory ordinals + per-kind subtree counts. Worker-parallel crawl
+        // does not guarantee parent eid < child eid, so aggregate along the
+        // DFS pre-order (`ord`), where every subtree is a contiguous range and
+        // children always follow their parent.
+        let mut dir_ord = vec![u32::MAX; entries.len()];
+        let mut n_dirs = 0u32;
+        for (i, e) in entries.iter().enumerate() {
+            if e.kind == KIND_DIR {
+                dir_ord[i] = n_dirs;
+                n_dirs += 1;
+            }
+        }
+        let mut subk = vec![0u32; n_dirs as usize * 4];
+        {
+            let n = entries.len();
+            let mut by_seq = vec![0u32; n];
+            for eid in 0..n {
+                by_seq[ord[eid] as usize] = eid as u32;
+            }
+            let mut acc = vec![0u32; n];
+            for k in 0..4usize {
+                for eid in 0..n {
+                    acc[ord[eid] as usize] = (entries[eid].kind as usize == k) as u32;
+                }
+                for seq in (0..n).rev() {
+                    let eid = by_seq[seq];
+                    let e = &entries[eid as usize];
+                    if e.kind == KIND_DIR {
+                        subk[dir_ord[eid as usize] as usize * 4 + k] = acc[seq];
+                    }
+                    if e.parent != NO_PARENT {
+                        acc[ord[e.parent as usize] as usize] += acc[seq];
+                    }
+                }
+            }
+        }
+
         // Name ids sorted by (length asc, id desc): rank order when no term
         // is present (score = 64 - len).
         let mut len_sorted: Vec<u32> = (0..n_names as u32).collect();
@@ -655,6 +707,8 @@ impl BuiltIndex {
             sub_count,
             ord,
             len_sorted,
+            dir_ord,
+            subk,
             py_arena,
             py_off,
             names_blob,
@@ -683,6 +737,8 @@ impl BuiltIndex {
             sub_count: &self.sub_count,
             ord: &self.ord,
             len_sorted: &self.len_sorted,
+            dir_ord: &self.dir_ord,
+            subk: &self.subk,
             py_arena: &self.py_arena,
             py_off: &self.py_off,
             names_blob: &self.names_blob,
@@ -703,10 +759,8 @@ fn owned_gram_view(g: &GramData) -> GramView<'_> {
         tri_off: &g.tri_off,
         quad_keys: &g.quad_keys,
         quad_off: &g.quad_off,
-        long5_keys: &g.long5_keys,
-        long5_slots: &g.long5_slots,
-        long6_keys: &g.long6_keys,
-        long6_slots: &g.long6_slots,
+        long_keys: std::array::from_fn(|li| g.long_keys[li].as_slice()),
+        long_slots: std::array::from_fn(|li| g.long_slots[li].as_slice()),
         accel: &g.accel,
         bytek: &g.bytek,
         n_accel_slots: g.n_accel_slots as usize,
@@ -770,7 +824,7 @@ impl BuiltIndex {
         };
 
         // ---- plan sections in memory-neutral slices ------------------------
-        const TOTAL_SECTIONS: usize = 20 + 2 * G_COUNT as usize;
+        const TOTAL_SECTIONS: usize = 22 + 2 * G_COUNT as usize;
         let mut plan: Vec<SectionPlan> = Vec::with_capacity(TOTAL_SECTIONS);
         let mut cur = align8(TABLE_HEADER + TOTAL_SECTIONS * SECTION_REC);
         let mut add = |id: u32, len: usize| -> usize {
@@ -801,6 +855,8 @@ impl BuiltIndex {
         let off_sub = add(S_SUB, self.sub_count.len() * 4);
         let off_ord = add(S_ORD, self.ord.len() * 4);
         let off_len_sorted = add(S_LEN_SORTED, self.len_sorted.len() * 4);
+        let off_dir_ord = add(S_DIR_ORD, self.dir_ord.len() * 4);
+        let off_subk = add(S_SUBK, self.subk.len() * 4);
         let _ = off_arena;
         let _ = (off_arena_off, off_entries, off_rank, off_ids);
         let _ = (off_child_rank, off_child_ids, off_sorted, off_py_arena);
@@ -825,10 +881,10 @@ impl BuiltIndex {
             add(base + G_QUAD_KEYS, g.quad_keys.len() * 4);
             add(base + G_QUAD_OFF, g.quad_off.len() * 4);
             add(base + G_BYTEK, g.bytek.len());
-            add(base + G_LONG5_KEYS, g.long5_keys.len() * 8);
-            add(base + G_LONG5_SLOTS, g.long5_slots.len() * 4);
-            add(base + G_LONG6_KEYS, g.long6_keys.len() * 8);
-            add(base + G_LONG6_SLOTS, g.long6_slots.len() * 4);
+            for li in 0..crate::ngram::LONG_LENS {
+                add(base + G_LONG_SEC_BASE + (li * 2) as u32, g.long_keys[li].len() * 16);
+                add(base + G_LONG_SEC_BASE + (li * 2 + 1) as u32, g.long_slots[li].len() * 4);
+            }
         };
         add_gram(GRAM_BASE, &self.gram);
         add_gram(PY_GRAM_BASE, &self.py_gram);
@@ -918,6 +974,8 @@ impl BuiltIndex {
         emit(&mut w, &mut pos, off_sub, u32_bytes(&self.sub_count))?;
         emit(&mut w, &mut pos, off_ord, u32_bytes(&self.ord))?;
         emit(&mut w, &mut pos, off_len_sorted, u32_bytes(&self.len_sorted))?;
+        emit(&mut w, &mut pos, off_dir_ord, u32_bytes(&self.dir_ord))?;
+        emit(&mut w, &mut pos, off_subk, u32_bytes(&self.subk))?;
 
         let mut emit_gram = |w: &mut BufWriter<std::fs::File>,
                              pos: &mut usize,
@@ -948,10 +1006,10 @@ impl BuiltIndex {
             emit(w, pos, at(G_QUAD_KEYS), u32_bytes(&g.quad_keys))?;
             emit(w, pos, at(G_QUAD_OFF), u32_bytes(&g.quad_off))?;
             emit(w, pos, at(G_BYTEK), &g.bytek)?;
-            emit(w, pos, at(G_LONG5_KEYS), u64_bytes(&g.long5_keys))?;
-            emit(w, pos, at(G_LONG5_SLOTS), u32_bytes(&g.long5_slots))?;
-            emit(w, pos, at(G_LONG6_KEYS), u64_bytes(&g.long6_keys))?;
-            emit(w, pos, at(G_LONG6_SLOTS), u32_bytes(&g.long6_slots))?;
+            for li in 0..crate::ngram::LONG_LENS {
+                emit(w, pos, at(G_LONG_SEC_BASE + (li * 2) as u32), u128_bytes(&g.long_keys[li]))?;
+                emit(w, pos, at(G_LONG_SEC_BASE + (li * 2 + 1) as u32), u32_bytes(&g.long_slots[li]))?;
+            }
             Ok(())
         };
         emit_gram(&mut w, &mut pos, GRAM_BASE, &self.gram)?;
@@ -969,6 +1027,12 @@ impl BuiltIndex {
 fn u64_bytes(v: &[u64]) -> &[u8] {
     debug_assert!(cfg!(target_endian = "little"));
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) }
+}
+
+#[inline]
+fn u128_bytes(v: &[u128]) -> &[u8] {
+    debug_assert!(cfg!(target_endian = "little"));
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 16) }
 }
 
 #[inline]
@@ -1122,6 +1186,13 @@ impl MappedIndex {
         unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u64, b.len() / 8) }
     }
 
+    #[inline]
+    fn u128s(&self, id: u32) -> &[u128] {
+        let b = self.sl(id);
+        assert!(b.len() % 16 == 0);
+        unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u128, b.len() / 16) }
+    }
+
     fn gram_view(&self, base: u32) -> GramView<'_> {
         let accel = self.sl(base + G_ACCEL);
         let n_slots = if SLOT_SIZE == 0 { 0 } else { accel.len() / SLOT_SIZE };
@@ -1132,10 +1203,10 @@ impl MappedIndex {
             tri_off: self.u32s(base + G_TRI_OFF),
             quad_keys: self.u32s(base + G_QUAD_KEYS),
             quad_off: self.u32s(base + G_QUAD_OFF),
-            long5_keys: self.u64s(base + G_LONG5_KEYS),
-            long5_slots: self.u32s(base + G_LONG5_SLOTS),
-            long6_keys: self.u64s(base + G_LONG6_KEYS),
-            long6_slots: self.u32s(base + G_LONG6_SLOTS),
+            long_keys: std::array::from_fn(|li| self.u128s(base + G_LONG_SEC_BASE + (li * 2) as u32)),
+            long_slots: std::array::from_fn(|li| {
+                self.u32s(base + G_LONG_SEC_BASE + (li * 2 + 1) as u32)
+            }),
             accel,
             bytek: self.sl(base + G_BYTEK),
             n_accel_slots: n_slots,
@@ -1184,6 +1255,8 @@ impl MappedIndex {
             sub_count: self.u32s(S_SUB),
             ord: self.u32s(S_ORD),
             len_sorted: self.u32s(S_LEN_SORTED),
+            dir_ord: self.u32s(S_DIR_ORD),
+            subk: self.u32s(S_SUBK),
             py_arena: self.sl(S_PY_ARENA),
             py_off: self.u32s(S_PY_OFF),
             names_blob: self.sl(S_NAMES_BLOB),
