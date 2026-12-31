@@ -382,6 +382,103 @@ fn collect_subtree(index: &LiveIndex<'_>, dir: u32, out: &mut Vec<u32>) {
     }
 }
 
+/// Scan the pinyin-initials column. The initial-string layout matches the name
+/// arena (NUL-terminated entries), so a match can never cross two names.
+fn scan_py(arena: &[u8], starts: &[u32], id_base: u32, needle: &[u8], out: &mut Vec<u64>) {
+    let n = starts.len();
+    if n == 0 || arena.is_empty() || needle.is_empty() || needle.len() > arena.len() {
+        return;
+    }
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut id = 0usize;
+    let mut last = u32::MAX;
+    for o in finder.find_iter(arena) {
+        while id < n {
+            let end = if id + 1 < n {
+                starts[id + 1] as usize
+            } else {
+                arena.len()
+            };
+            if end > o {
+                break;
+            }
+            id += 1;
+        }
+        if id >= n {
+            break;
+        }
+        let gid = id_base + id as u32;
+        if gid == last {
+            continue;
+        }
+        last = gid;
+        let pos = o - starts[id] as usize;
+        let base = if pos == 0 { 600 } else { 300 };
+        out.push(pack_key(base, 0, gid));
+    }
+}
+
+/// Scan one flat lowercased arena for a single free-text term, computing the
+/// rank key inline from the match position instead of re-scanning each name.
+/// Scores match `score_name` exactly.
+///
+/// `offs` holds name start offsets; the base arena appends a sentinel (so
+/// `n_names = offs.len() - 1`), the overlay arena does not (`n_names =
+/// offs.len()`), and for the last name the end is the arena length.
+fn scan_one_term(
+    arena: &[u8],
+    offs: &[u32],
+    n_names: usize,
+    id_base: u32,
+    needle: &[u8],
+    out: &mut Vec<u64>,
+) {
+    if n_names == 0 || needle.is_empty() || arena.is_empty() || needle.len() > arena.len() {
+        return;
+    }
+    #[inline]
+    fn end_of(arena_len: usize, offs: &[u32], i: usize) -> usize {
+        if i + 1 < offs.len() {
+            offs[i + 1] as usize
+        } else {
+            arena_len
+        }
+    }
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut id = 0usize;
+    let mut last = u32::MAX;
+    for o in finder.find_iter(arena) {
+        while id < n_names && end_of(arena.len(), offs, id) <= o {
+            id += 1;
+        }
+        if id >= n_names {
+            break;
+        }
+        let gid = id_base + id as u32;
+        if gid == last {
+            continue;
+        }
+        last = gid;
+        let start = offs[id] as usize;
+        let end = end_of(arena.len(), offs, id) - 1; // drop the NUL terminator
+        let len = end - start;
+        let pos = o - start;
+        let base = if pos == 0 {
+            if len == needle.len() {
+                1200
+            } else {
+                1000
+            }
+        } else if !is_word_byte(arena[o - 1]) {
+            700
+        } else {
+            400
+        };
+        let score = base + 64u32.saturating_sub(len as u32);
+        out.push(pack_key(score, len, gid));
+    }
+}
+
 pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
     let t0 = Instant::now();
     let mut res = SearchResult::default();
@@ -446,7 +543,58 @@ pub fn search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchResult {
         .max_by_key(|t| t.text.len());
 
     let mut cands: Vec<u64> = Vec::new();
-    {
+    let single_term = q.terms.len() == 1
+        && !q.terms[0].negate
+        && !q.terms[0].prefix
+        && !q.terms[0].suffix
+        && q.exts.is_empty()
+        && q.kind.is_none()
+        && q.in_path.is_none();
+    if single_term {
+        // Inline scoring straight from arena offsets: skips the per-candidate
+        // gather + re-scan that the general path needs.
+        let t = &q.terms[0].text;
+        let base_n = index.base.arena_off.len() - 1;
+        scan_one_term(&index.base.arena, &index.base.arena_off, base_n, 0, t, &mut cands);
+        if !index.ov.arena.is_empty() {
+            let ov_n = index.ov.arena_off.len();
+            scan_one_term(
+                &index.ov.arena,
+                &index.ov.arena_off,
+                ov_n,
+                index.ov.base_n_names,
+                t,
+                &mut cands,
+            );
+        }
+        res.names_scanned = cands.len() as u64;
+        // Pinyin initials as a secondary source for pure-letter queries: "sjbg"
+        // finds 设计报告. Lower rank than any literal match of the same class.
+        if !t.is_empty() && t.iter().all(|b| b.is_ascii_lowercase()) {
+            let lit_len = cands.len();
+            let mut py: Vec<u64> = Vec::new();
+            let bn = index.ov.base_n_names as usize;
+            scan_py(&index.base.py_arena, &index.base.py_off[..bn], 0, t, &mut py);
+            if !index.ov.py_arena.is_empty() {
+                scan_py(&index.ov.py_arena, &index.ov.py_off, index.ov.base_n_names, t, &mut py);
+            }
+            if !py.is_empty() {
+                // Literal candidates and pinyin candidates are both in
+                // ascending name-id order: merge, dropping ids already present.
+                let mut p = 0usize;
+                for k in py {
+                    let g = (k & 0xFF_FFFF) as u32;
+                    while p < lit_len && ((cands[p] & 0xFF_FFFF) as u32) < g {
+                        p += 1;
+                    }
+                    if p < lit_len && ((cands[p] & 0xFF_FFFF) as u32) == g {
+                        continue;
+                    }
+                    cands.push(k);
+                }
+            }
+        }
+    } else {
         let mut push = |id: u32| {
             let name = index.name_bytes(id);
             if !q.exts.is_empty() && !ext_matches(name, &q.exts) {

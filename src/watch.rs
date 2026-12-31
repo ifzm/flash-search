@@ -77,7 +77,7 @@ extern "C" {
 /// Start the FSEvents stream on a dedicated thread. The callback needs `Shared`
 /// to stay alive; the thread owns an `Arc` clone for that purpose.
 pub fn spawn(shared: Arc<Shared>, since_when: u64) {
-    let roots: Vec<String> = shared.index.view().roots.to_vec();
+    let roots: Vec<String> = shared.roots.clone();
     std::thread::Builder::new()
         .name("me-watch".into())
         .spawn(move || unsafe {
@@ -114,7 +114,7 @@ pub fn spawn(shared: Arc<Shared>, since_when: u64) {
                 &ctx,
                 arr,
                 since_when,
-                0.3,
+                0.15,
                 FLAG_WATCH_ROOT | FLAG_NO_DEFER,
             );
             if stream.is_null() {
@@ -141,9 +141,13 @@ extern "C" fn fs_callback(
     event_flags: *const u32,
     event_ids: *const u64,
 ) {
-    let shared = unsafe { &*(info as *const Shared) };
+    // Reborrow the Arc that the watcher thread owns for the life of the stream.
+    let shared: Arc<Shared> = unsafe {
+        Arc::increment_strong_count(info as *const Shared);
+        Arc::from_raw(info as *const Shared)
+    };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        handle_events(shared, num_events, event_paths, event_flags, event_ids);
+        handle_events(&shared, num_events, event_paths, event_flags, event_ids);
     }));
     if r.is_err() {
         eprintln!("[me] watcher: callback panicked (swallowed)");
@@ -151,7 +155,7 @@ extern "C" fn fs_callback(
 }
 
 unsafe fn handle_events(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     num_events: usize,
     event_paths: *mut c_void,
     event_flags: *const u32,
@@ -161,7 +165,7 @@ unsafe fn handle_events(
         return;
     }
     let pp = event_paths as *const *const c_char;
-    let mut events: Vec<(Vec<u8>, u32)> = Vec::with_capacity(num_events);
+    let mut events: Vec<(Vec<u8>, u32, u64)> = Vec::with_capacity(num_events);
     let mut max_id = 0u64;
     for i in 0..num_events {
         let p = *pp.add(i);
@@ -174,49 +178,85 @@ unsafe fn handle_events(
         if id > max_id {
             max_id = id;
         }
-        events.push((bytes, flags));
+        events.push((bytes, flags, id));
+    }
+    if events.is_empty() {
+        return;
     }
 
-    let paused = shared.paused.load(Ordering::Relaxed);
-    if !paused {
-        // Process shallow paths first: parents before their children, so that
-        // a newly created directory exists in the index before its contents.
-        events.sort_by_key(|(p, _)| p.iter().filter(|&&b| b == b'/').count());
-
-        let roots: Vec<String> = shared.roots.clone();
-        let mut journal = shared.journal.lock().unwrap();
-        for (path, flags) in &events {
-            // The daemon's own writes (journal, state, endpoint) must never
-            // come back as index events, or the watcher feeds itself.
-            if path.starts_with(&shared.data_dir) {
-                continue;
-            }
-            if flags & (EV_MUST_SCAN_SUBDIRS | EV_USER_DROPPED | EV_KERNEL_DROPPED | EV_IDS_WRAPPED | EV_ROOT_CHANGED)
-                != 0
-            {
-                // History is incomplete for this subtree; a full rebuild is
-                // the only safe answer. Surfaced via /health.
-                shared.rescan_needed.store(true, Ordering::Relaxed);
-                eprintln!(
-                    "[me] watcher: dropped events ({:#x}) at {:?}; rebuild recommended",
-                    flags,
-                    String::from_utf8_lossy(path)
-                );
-                continue;
-            }
-            let (root_idx, rel) = match resolve_root(&roots, path) {
-                Some(v) => v,
-                None => continue,
-            };
-            apply_dir_change(shared, &mut journal, root_idx, path, &rel);
+    if shared.rebuilding.load(Ordering::SeqCst) {
+        // A rebuild is in flight: park the events and replay them against the
+        // fresh base once the swap has happened.
+        let mut g = shared.pending_events.lock().unwrap();
+        if g.len() < 200_000 {
+            g.extend(events);
+        } else if !events.is_empty() {
+            // Too many to buffer: fall back to a rescan after the rebuild.
+            shared.rescan_needed.store(true, Ordering::Relaxed);
         }
-        journal.flush();
-        shared.journal_bytes.store(journal.bytes, Ordering::Relaxed);
+        return;
     }
 
+    apply_batch(shared, &events);
     if max_id > 0 {
         shared.last_event_id.store(max_id, Ordering::Relaxed);
         write_state(shared, max_id);
+    }
+}
+
+/// Apply a batch of raw FSEvents `(path, flags, id)` tuples to the live index.
+/// Shallow paths go first so a newly created directory exists before its
+/// contents are processed.
+pub fn apply_batch(shared: &Arc<Shared>, events: &[(Vec<u8>, u32, u64)]) {
+    if shared.paused.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut order: Vec<&(Vec<u8>, u32, u64)> = events.iter().collect();
+    order.sort_by_key(|(p, _, _)| p.iter().filter(|&&b| b == b'/').count());
+
+    let holder = shared.holder();
+    let base = holder.view();
+    let roots: Vec<String> = shared.roots.clone();
+    let t0 = std::time::Instant::now();
+    let mut applied = 0usize;
+    let mut journal = shared.journal.lock().unwrap();
+    for (path, flags, _) in order {
+        // The daemon's own writes (journal, state, endpoint) must never come
+        // back as index events, or the watcher feeds itself.
+        if path.starts_with(&shared.data_dir) {
+            continue;
+        }
+        if flags
+            & (EV_MUST_SCAN_SUBDIRS | EV_USER_DROPPED | EV_KERNEL_DROPPED | EV_IDS_WRAPPED | EV_ROOT_CHANGED)
+            != 0
+        {
+            shared.rescan_needed.store(true, Ordering::Relaxed);
+            eprintln!(
+                "[me] watcher: dropped events ({:#x}) at {:?}; scheduling rebuild",
+                flags,
+                String::from_utf8_lossy(path)
+            );
+            crate::server::trigger_rebuild(shared, "rescan");
+            continue;
+        }
+        let (root_idx, rel) = match resolve_root(&roots, path) {
+            Some(v) => v,
+            None => continue,
+        };
+        apply_dir_change(shared, &base, &mut journal, root_idx, path, &rel);
+        applied += 1;
+    }
+    journal.flush();
+    shared.journal_bytes.store(journal.bytes, Ordering::Relaxed);
+    // Surface backlog: a slow batch means feedback latency grows for everyone.
+    let el = t0.elapsed();
+    if el.as_millis() >= 150 || applied >= 64 {
+        eprintln!(
+            "[me] watcher: {} events ({} dirs) in {:.0}ms",
+            events.len(),
+            applied,
+            el.as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -343,6 +383,7 @@ fn find_dir(base: &IndexView, ov: &Overlay, root: u16, comps: &[&[u8]]) -> Optio
 
 fn apply_dir_change(
     shared: &Shared,
+    base: &IndexView,
     journal: &mut Journal,
     root_idx: usize,
     path: &[u8],
@@ -350,14 +391,13 @@ fn apply_dir_change(
 ) {
     let root = root_idx as u16;
     let listed = list_dir(path);
-    let base = shared.index.view();
 
     // Fast path for a deleted directory: nothing to list.
     let mut ov = shared.overlay.write().unwrap();
     let parent = if rel.is_empty() {
         NO_PARENT
     } else {
-        match find_dir(&base, &ov, root, rel) {
+        match find_dir(base, &ov, root, rel) {
             Some(p) => p,
             None => {
                 // Unknown directory (its creation might not be indexed yet):
@@ -371,7 +411,7 @@ fn apply_dir_change(
     match listed {
         Ok(children) => {
             let existing: Vec<(u32, u32)> = {
-                let lv = LiveIndex { base, ov: &ov };
+                let lv = LiveIndex { base: *base, ov: &ov };
                 lv.live_children(parent, root)
             };
             let mut by_name: HashMap<u32, u32> = HashMap::with_capacity(existing.len());
@@ -381,14 +421,14 @@ fn apply_dir_change(
             let mut seen: HashSet<u32> = HashSet::with_capacity(children.len());
 
             for c in &children {
-                let nid = ov.resolve_name(&base, &c.name);
+                let nid = ov.resolve_name(base, &c.name);
                 if let Some(&eid) = by_name.get(&nid) {
                     seen.insert(eid);
                     if ov.is_deleted(eid) {
                         ov.revive(eid);
                         journal.append(&overlay::enc_revive(eid));
                     }
-                    if ov.differs(&base, eid, c.mtime, c.size) {
+                    if ov.differs(base, eid, c.mtime, c.size) {
                         ov.update(eid, c.mtime, c.size);
                         journal.append(&overlay::enc_update(eid, c.mtime, c.size));
                     }
@@ -401,13 +441,13 @@ fn apply_dir_change(
             }
             for (_, eid) in existing {
                 if !seen.contains(&eid) {
-                    delete_subtree(&base, &mut ov, eid, journal);
+                    delete_subtree(base, &mut ov, eid, journal);
                 }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if parent != NO_PARENT {
-                delete_subtree(&base, &mut ov, parent, journal);
+                delete_subtree(base, &mut ov, parent, journal);
             }
         }
         Err(_) => { /* permission or transient: leave as is */ }

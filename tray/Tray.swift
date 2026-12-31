@@ -96,7 +96,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let overlay = h["overlay_entries"] as? Int ?? 0
                 var line = "已索引 \(entries) 条 · 更新于 \(age)s 前"
                 if overlay > 0 { line += " · 增量 \(overlay)" }
-                if (h["rescan_needed"] as? Bool ?? false) { line += " · 建议重建" }
+                if (h["rebuilding"] as? Bool ?? false) { line += " · 后台重建中" }
+                if (h["rescan_needed"] as? Bool ?? false) { line += " · 需要重建" }
                 self.statusLine.title = line
                 self.paused = (h["paused"] as? Bool) ?? false
                 self.pauseItem.title = self.paused ? "继续监视" : "暂停监视"
@@ -113,13 +114,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func rebuild() {
-        let flagPath = "\(dataDir)/rebuild.flag"
-        FileManager.default.createFile(atPath: flagPath, contents: Data())
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["kickstart", "-k", "gui/\(getuid())/\(label)"]
-        try? p.run()
-        statusLine.title = "正在重建索引…"
+        // Ask the daemon to rebuild in the background; queries keep being
+        // served from the old index until the new one swaps in.
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = api("/rebuild")
+            DispatchQueue.main.async { self.refresh() }
+        }
+        statusLine.title = "后台重建中（不影响搜索）…"
     }
 
     @objc func openDataDir() {

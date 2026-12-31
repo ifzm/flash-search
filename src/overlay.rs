@@ -11,6 +11,21 @@ use std::sync::Arc;
 
 use crate::index::{Entry, IndexView};
 
+/// Initial letters of the CJK characters in `name`, in order, ASCII lowercase
+/// (e.g. "设计报告" -> "sjbg"). Non-CJK characters contribute nothing.
+pub fn pinyin_initials(name: &str) -> Vec<u8> {
+    use pinyin::ToPinyin;
+    let mut out = Vec::new();
+    for ch in name.chars() {
+        if !ch.is_ascii() {
+            if let Some(p) = ch.to_pinyin() {
+                out.extend_from_slice(p.first_letter().as_bytes());
+            }
+        }
+    }
+    out
+}
+
 /// Number of overlay names is capped far below 4G by `u32`; the delta is what
 /// matters.
 #[derive(Default)]
@@ -23,6 +38,9 @@ pub struct Overlay {
     /// Lowercased overlay names, NUL-terminated, for SIMD scanning.
     pub arena: Vec<u8>,
     pub arena_off: Vec<u32>,
+    /// Pinyin initials of overlay names, same layout as `arena`.
+    pub py_arena: Vec<u8>,
+    pub py_off: Vec<u32>,
     /// Overlay entries; global id = base_n_entries + index.
     pub entries: Vec<Entry>,
     /// Global name id -> overlay entry ids carrying that name.
@@ -45,6 +63,8 @@ impl Overlay {
             name_map: HashMap::new(),
             arena: Vec::new(),
             arena_off: Vec::new(),
+            py_arena: Vec::new(),
+            py_off: Vec::new(),
             entries: Vec::new(),
             extra_entries: HashMap::new(),
             deleted_base: vec![0u64; (base_n_entries as usize).div_ceil(64)],
@@ -84,6 +104,9 @@ impl Overlay {
         self.arena
             .extend(owned.as_bytes().iter().map(|b| b.to_ascii_lowercase()));
         self.arena.push(0);
+        self.py_off.push(self.py_arena.len() as u32);
+        self.py_arena.extend_from_slice(&pinyin_initials(&owned));
+        self.py_arena.push(0);
         self.names.push(owned.clone());
         self.name_map.insert(owned, local);
         self.base_n_names + local

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 memchr = "2"
+pinyin = "0.11.0"
 
 [profile.release]
 opt-level = 3

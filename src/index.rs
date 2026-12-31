@@ -76,6 +76,9 @@ pub struct IndexView<'a> {
     pub child_rank: &'a [u32],
     pub child_ids: &'a [u32],
     pub sorted_names: &'a [u32],
+    /// Pinyin initials (ASCII lowercase), NUL-terminated, one entry per name.
+    pub py_arena: &'a [u8],
+    pub py_off: &'a [u32],
     pub names_blob: &'a [u8],
     pub names_off: &'a [u32],
     pub roots: &'a [String],
@@ -94,6 +97,14 @@ impl<'a> IndexView<'a> {
         let a = self.arena_off[id as usize] as usize;
         let b = self.arena_off[id as usize + 1] as usize;
         &self.arena[a..b - 1]
+    }
+
+    /// Pinyin initials for name `id` (empty when the name has no CJK chars).
+    #[inline]
+    pub fn py_bytes(&self, id: u32) -> &'a [u8] {
+        let a = self.py_off[id as usize] as usize;
+        let b = self.py_off[id as usize + 1] as usize;
+        &self.py_arena[a..b - 1]
     }
 
     /// Original-case name for display.
@@ -210,6 +221,8 @@ pub struct BuiltIndex {
     pub child_rank: Vec<u32>,
     pub child_ids: Vec<u32>,
     pub sorted_names: Vec<u32>,
+    pub py_arena: Vec<u8>,
+    pub py_off: Vec<u32>,
     pub names_blob: Vec<u8>,
     pub names_off: Vec<u32>,
     pub roots: Vec<String>,
@@ -231,6 +244,8 @@ impl BuiltIndex {
 
         let mut arena = Vec::with_capacity(names.len() * 20);
         let mut arena_off = Vec::with_capacity(names.len() + 1);
+        let mut py_arena: Vec<u8> = Vec::new();
+        let mut py_off: Vec<u32> = Vec::with_capacity(names.len() + 1);
         let mut names_blob = Vec::with_capacity(names.len() * 20);
         let mut names_off = Vec::with_capacity(names.len() + 1);
         for n in &names {
@@ -240,11 +255,16 @@ impl BuiltIndex {
             arena.extend(n.as_bytes().iter().map(|b| b.to_ascii_lowercase()));
             arena.push(0);
 
+            py_off.push(py_arena.len() as u32);
+            py_arena.extend_from_slice(&crate::overlay::pinyin_initials(n));
+            py_arena.push(0);
+
             names_off.push(names_blob.len() as u32);
             names_blob.extend_from_slice(n.as_bytes());
             names_blob.push(0);
         }
         arena_off.push(arena.len() as u32);
+        py_off.push(py_arena.len() as u32);
         names_off.push(names_blob.len() as u32);
         drop(names);
 
@@ -317,6 +337,8 @@ impl BuiltIndex {
             child_rank,
             child_ids,
             sorted_names,
+            py_arena,
+            py_off,
             names_blob,
             names_off,
             roots,
@@ -334,6 +356,8 @@ impl BuiltIndex {
             child_rank: &self.child_rank,
             child_ids: &self.child_ids,
             sorted_names: &self.sorted_names,
+            py_arena: &self.py_arena,
+            py_off: &self.py_off,
             names_blob: &self.names_blob,
             names_off: &self.names_off,
             roots: &self.roots,
@@ -353,9 +377,9 @@ pub fn unix_now() -> u64 {
 // File format
 // ---------------------------------------------------------------------------
 
-const MAGIC: &[u8; 8] = b"MEIDX2\0\0";
-const HEADER_LEN: usize = 200;
-const VERSION: u32 = 2;
+const MAGIC: &[u8; 8] = b"MEIDX3\0\0";
+const HEADER_LEN: usize = 224;
+const VERSION: u32 = 3;
 
 fn put_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -384,8 +408,15 @@ fn align8(x: usize) -> usize {
 }
 
 impl BuiltIndex {
-    /// Serialize to `path` atomically (temp file + rename).
+    /// Serialize to `path` atomically (temp file + rename). Sections are
+    /// streamed straight to the file so no second copy of the index has to be
+    /// materialised in memory (that copy used to cost ~200MB at peak).
     pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
+        use std::io::{BufWriter, Write};
+        #[cfg(not(target_endian = "little"))]
+        compile_error!("index format assumes a little-endian host");
+        const _: [(); 24] = [(); std::mem::size_of::<Entry>()];
+
         let roots_blob: Vec<u8> = {
             let mut v = Vec::new();
             for r in &self.roots {
@@ -405,88 +436,102 @@ impl BuiltIndex {
         let off_child_rank = align8(off_ids + self.ids.len() * 4);
         let off_child_ids = align8(off_child_rank + self.child_rank.len() * 4);
         let off_sorted_names = align8(off_child_ids + self.child_ids.len() * 4);
-        let off_names_blob = align8(off_sorted_names + self.sorted_names.len() * 4);
+        let off_py_arena = align8(off_sorted_names + self.sorted_names.len() * 4);
+        let off_py_off = align8(off_py_arena + self.py_arena.len());
+        let off_names_blob = align8(off_py_off + self.py_off.len() * 4);
         let off_names_off = align8(off_names_blob + self.names_blob.len());
-        let total = off_names_off + self.names_off.len() * 4;
 
-        let mut buf = vec![0u8; total];
-        buf[0..8].copy_from_slice(MAGIC);
-        put_u64(&mut buf, 8, self.entries.len() as u64);
-        put_u64(&mut buf, 16, (self.arena_off.len() - 1) as u64);
-        put_u64(&mut buf, 24, self.arena.len() as u64);
-        put_u64(&mut buf, 32, self.names_blob.len() as u64);
-        put_u64(&mut buf, 40, self.meta.built_at);
-        put_u64(&mut buf, 48, self.meta.crawl_nanos);
-        put_u64(&mut buf, 56, self.meta.dirs);
-        put_u64(&mut buf, 64, self.meta.files);
-        put_u64(&mut buf, 72, self.meta.links);
-        put_u64(&mut buf, 80, self.meta.other);
-        put_u64(&mut buf, 88, self.meta.unreadable);
-        put_u32(&mut buf, 96, roots_count);
-        put_u32(&mut buf, 100, roots_len);
-        put_u32(&mut buf, 104, self.meta.threads);
-        put_u32(&mut buf, 108, VERSION);
-        put_u64(&mut buf, 112, off_arena as u64);
-        put_u64(&mut buf, 120, off_arena_off as u64);
-        put_u64(&mut buf, 128, off_entries as u64);
-        put_u64(&mut buf, 136, off_rank as u64);
-        put_u64(&mut buf, 144, off_ids as u64);
-        put_u64(&mut buf, 152, off_names_blob as u64);
-        put_u64(&mut buf, 160, off_names_off as u64);
-        put_u64(&mut buf, 168, HEADER_LEN as u64);
-        put_u64(&mut buf, 176, off_child_rank as u64);
-        put_u64(&mut buf, 184, off_child_ids as u64);
-        put_u64(&mut buf, 192, off_sorted_names as u64);
-
-        buf[HEADER_LEN..HEADER_LEN + roots_blob.len()].copy_from_slice(&roots_blob);
-        buf[off_arena..off_arena + self.arena.len()].copy_from_slice(&self.arena);
-        let dst = &mut buf[off_arena_off..off_arena_off + self.arena_off.len() * 4];
-        for (i, v) in self.arena_off.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let dst = &mut buf[off_entries..off_entries + self.entries.len() * 24];
-        for (i, e) in self.entries.iter().enumerate() {
-            let o = i * 24;
-            put_u32(dst, o, e.name);
-            put_u32(dst, o + 4, e.parent);
-            put_u32(dst, o + 8, e.mtime);
-            dst[o + 12..o + 14].copy_from_slice(&e.root.to_le_bytes());
-            dst[o + 14] = e.kind;
-            dst[o + 15] = e.flags;
-            put_u64(dst, o + 16, e.size);
-        }
-        let dst = &mut buf[off_rank..off_rank + self.rank.len() * 4];
-        for (i, v) in self.rank.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let dst = &mut buf[off_ids..off_ids + self.ids.len() * 4];
-        for (i, v) in self.ids.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let dst = &mut buf[off_child_rank..off_child_rank + self.child_rank.len() * 4];
-        for (i, v) in self.child_rank.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let dst = &mut buf[off_child_ids..off_child_ids + self.child_ids.len() * 4];
-        for (i, v) in self.child_ids.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let dst = &mut buf[off_sorted_names..off_sorted_names + self.sorted_names.len() * 4];
-        for (i, v) in self.sorted_names.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[off_names_blob..off_names_blob + self.names_blob.len()].copy_from_slice(&self.names_blob);
-        let dst = &mut buf[off_names_off..off_names_off + self.names_off.len() * 4];
-        for (i, v) in self.names_off.iter().enumerate() {
-            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
+        let mut header = vec![0u8; HEADER_LEN];
+        header[0..8].copy_from_slice(MAGIC);
+        put_u64(&mut header, 8, self.entries.len() as u64);
+        put_u64(&mut header, 16, (self.arena_off.len() - 1) as u64);
+        put_u64(&mut header, 24, self.arena.len() as u64);
+        put_u64(&mut header, 32, self.names_blob.len() as u64);
+        put_u64(&mut header, 40, self.meta.built_at);
+        put_u64(&mut header, 48, self.meta.crawl_nanos);
+        put_u64(&mut header, 56, self.meta.dirs);
+        put_u64(&mut header, 64, self.meta.files);
+        put_u64(&mut header, 72, self.meta.links);
+        put_u64(&mut header, 80, self.meta.other);
+        put_u64(&mut header, 88, self.meta.unreadable);
+        put_u32(&mut header, 96, roots_count);
+        put_u32(&mut header, 100, roots_len);
+        put_u32(&mut header, 104, self.meta.threads);
+        put_u32(&mut header, 108, VERSION);
+        put_u64(&mut header, 112, off_arena as u64);
+        put_u64(&mut header, 120, off_arena_off as u64);
+        put_u64(&mut header, 128, off_entries as u64);
+        put_u64(&mut header, 136, off_rank as u64);
+        put_u64(&mut header, 144, off_ids as u64);
+        put_u64(&mut header, 152, off_names_blob as u64);
+        put_u64(&mut header, 160, off_names_off as u64);
+        put_u64(&mut header, 168, HEADER_LEN as u64);
+        put_u64(&mut header, 176, off_child_rank as u64);
+        put_u64(&mut header, 184, off_child_ids as u64);
+        put_u64(&mut header, 192, off_sorted_names as u64);
+        put_u64(&mut header, 200, off_py_arena as u64);
+        put_u64(&mut header, 208, off_py_off as u64);
+        put_u64(&mut header, 216, self.py_arena.len() as u64);
 
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &buf)?;
+        let file = std::fs::File::create(&tmp)?;
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+        let mut pos: usize = 0;
+
+        w.write_all(&header)?;
+        pos += HEADER_LEN;
+        w.write_all(&roots_blob)?;
+        pos += roots_blob.len();
+
+        put_padded(&mut w, &mut pos, off_arena, &self.arena)?;
+        put_padded(&mut w, &mut pos, off_arena_off, u32_bytes(&self.arena_off))?;
+        // Entry is #[repr(C)] with no padding: name/parent/mtime, root/kind/flags, size.
+        let ebytes = unsafe {
+            std::slice::from_raw_parts(
+                self.entries.as_ptr() as *const u8,
+                self.entries.len() * std::mem::size_of::<Entry>(),
+            )
+        };
+        put_padded(&mut w, &mut pos, off_entries, ebytes)?;
+        put_padded(&mut w, &mut pos, off_rank, u32_bytes(&self.rank))?;
+        put_padded(&mut w, &mut pos, off_ids, u32_bytes(&self.ids))?;
+        put_padded(&mut w, &mut pos, off_child_rank, u32_bytes(&self.child_rank))?;
+        put_padded(&mut w, &mut pos, off_child_ids, u32_bytes(&self.child_ids))?;
+        put_padded(&mut w, &mut pos, off_sorted_names, u32_bytes(&self.sorted_names))?;
+        put_padded(&mut w, &mut pos, off_py_arena, &self.py_arena)?;
+        put_padded(&mut w, &mut pos, off_py_off, u32_bytes(&self.py_off))?;
+        put_padded(&mut w, &mut pos, off_names_blob, &self.names_blob)?;
+        put_padded(&mut w, &mut pos, off_names_off, u32_bytes(&self.names_off))?;
+
+        let file = w.into_inner().map_err(|e| e.into_error())?;
+        file.sync_data().ok();
+        drop(file);
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }
+
+/// Write `bytes` at absolute file offset `target`, zero-padding the gap
+/// (always < 8 bytes because sections are 8-byte aligned).
+fn put_padded(w: &mut impl io::Write, pos: &mut usize, target: usize, bytes: &[u8]) -> io::Result<()> {
+    if target > *pos {
+        let pad = target - *pos;
+        debug_assert!(pad <= 8);
+        w.write_all(&[0u8; 8][..pad])?;
+        *pos = target;
+    }
+    w.write_all(bytes)?;
+    *pos += bytes.len();
+    Ok(())
+}
+
+#[inline]
+fn u32_bytes(v: &[u32]) -> &[u8] {
+    // Little-endian host: the in-memory representation is the file format.
+    debug_assert!(cfg!(target_endian = "little"));
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
 
 /// Read-only memory map of a persisted index.
 pub struct MappedIndex {
@@ -502,6 +547,9 @@ pub struct MappedIndex {
     off_child_rank: usize,
     off_child_ids: usize,
     off_sorted_names: usize,
+    off_py_arena: usize,
+    off_py_off: usize,
+    py_arena_len: usize,
     off_names_blob: usize,
     off_names_off: usize,
     n_entries: usize,
@@ -578,6 +626,9 @@ impl MappedIndex {
             off_child_rank: get_u64(bytes, 176) as usize,
             off_child_ids: get_u64(bytes, 184) as usize,
             off_sorted_names: get_u64(bytes, 192) as usize,
+            off_py_arena: get_u64(bytes, 200) as usize,
+            off_py_off: get_u64(bytes, 208) as usize,
+            py_arena_len: get_u64(bytes, 216) as usize,
             n_entries: get_u64(bytes, 8) as usize,
             n_names: get_u64(bytes, 16) as usize,
             arena_len: get_u64(bytes, 24) as usize,
@@ -604,6 +655,8 @@ impl MappedIndex {
             child_rank: as_u32_slice(&b[self.off_child_rank..self.off_child_rank + (e + 2) * 4]),
             child_ids: as_u32_slice(&b[self.off_child_ids..self.off_child_ids + e * 4]),
             sorted_names: as_u32_slice(&b[self.off_sorted_names..self.off_sorted_names + n * 4]),
+            py_arena: &b[self.off_py_arena..self.off_py_arena + self.py_arena_len],
+            py_off: as_u32_slice(&b[self.off_py_off..self.off_py_off + (n + 1) * 4]),
             names_blob: &b[self.off_names_blob..self.off_names_blob + self.names_len],
             names_off: as_u32_slice(&b[self.off_names_off..self.off_names_off + (n + 1) * 4]),
             roots: &self.roots,

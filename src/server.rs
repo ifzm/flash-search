@@ -47,10 +47,16 @@ impl Journal {
 }
 
 pub struct Shared {
-    pub index: IndexHolder,
+    /// Swappable so a background rebuild can replace the base index without
+    /// stopping the service.
+    pub index: RwLock<Arc<IndexHolder>>,
     pub overlay: RwLock<Overlay>,
     pub journal: Mutex<Journal>,
     pub paused: AtomicBool,
+    pub rebuilding: AtomicBool,
+    /// Events that arrived while a rebuild was in flight; replayed afterwards.
+    pub pending_events: Mutex<Vec<(Vec<u8>, u32, u64)>>,
+    pub last_rebuild_unix: AtomicU64,
     pub rescan_needed: AtomicBool,
     pub last_event_id: AtomicU64,
     pub journal_bytes: AtomicU64,
@@ -61,6 +67,12 @@ pub struct Shared {
     pub started: Instant,
     pub queries: AtomicU64,
     pub latencies_ns: Mutex<Vec<u64>>,
+}
+
+impl Shared {
+    pub fn holder(&self) -> Arc<IndexHolder> {
+        self.index.read().unwrap().clone()
+    }
 }
 
 fn home_dir() -> PathBuf {
@@ -216,7 +228,7 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn handle(mut stream: TcpStream, shared: &Shared) {
+fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 8192];
     let mut n = 0usize;
@@ -265,7 +277,8 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
         return respond(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
     }
 
-    let base = shared.index.view();
+    let holder = shared.holder();
+    let base = holder.view();
     let meta = *base.meta;
     let ov_len = shared.overlay.read().unwrap().entries.len();
 
@@ -296,6 +309,8 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
             s.push_str(if shared.paused.load(Ordering::Relaxed) { "true" } else { "false" });
             s.push_str(",\"rescan_needed\":");
             s.push_str(if shared.rescan_needed.load(Ordering::Relaxed) { "true" } else { "false" });
+            s.push_str(",\"rebuilding\":");
+            s.push_str(if shared.rebuilding.load(Ordering::Relaxed) { "true" } else { "false" });
             s.push_str(",\"last_event_id\":");
             s.push_str(&shared.last_event_id.load(Ordering::Relaxed).to_string());
             s.push_str(",\"roots\":[");
@@ -324,6 +339,11 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
             );
             respond(&mut stream, "200 OK", &s);
         }
+        "/rebuild" => {
+            let started = trigger_rebuild(shared, "http");
+            let body = if started { r#"{"rebuilding":true}"# } else { r#"{"rebuilding":false,"reason":"already running"}"# };
+            respond(&mut stream, "200 OK", body);
+        }
         "/pause" => {
             shared.paused.store(true, Ordering::Relaxed);
             respond(&mut stream, "200 OK", r#"{"paused":true}"#);
@@ -343,6 +363,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
             let live = LiveIndex { base, ov: &ov };
             let res = search(&live, &q, limit);
             drop(ov);
+            drop(holder);
             shared.queries.fetch_add(1, Ordering::Relaxed);
             {
                 let mut l = shared.latencies_ns.lock().unwrap();
@@ -437,8 +458,20 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
     // A journal that has grown large is cheaper to fold by re-crawling than
     // to replay.
     const JOURNAL_REBUILD_LIMIT: u64 = 32 * 1024 * 1024;
-    let rebuild = rebuild || flag.exists() || !idx_path.exists() || saved_jlen > JOURNAL_REBUILD_LIMIT;
+    let mut rebuild = rebuild || flag.exists() || !idx_path.exists() || saved_jlen > JOURNAL_REBUILD_LIMIT;
     let _ = std::fs::remove_file(&flag);
+    // Open the mapped index up front: an old-format or corrupted file must
+    // lead to a rebuild, not to a crash loop.
+    let mut mapped: Option<MappedIndex> = None;
+    if !rebuild {
+        match MappedIndex::open(&idx_path) {
+            Ok(m) => mapped = Some(m),
+            Err(e) => {
+                eprintln!("[me] index unusable ({}), rebuilding", e);
+                rebuild = true;
+            }
+        }
+    }
 
     let mut since_when;
     let holder = if rebuild {
@@ -468,7 +501,7 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
         IndexHolder::Built(built)
     } else {
         since_when = if saved_id == 0 { watch::SINCE_NOW } else { saved_id };
-        IndexHolder::Mapped(MappedIndex::open(&idx_path)?)
+        IndexHolder::Mapped(mapped.take().expect("mapped index opened above"))
     };
 
     // Replay journal into the overlay.
@@ -499,13 +532,16 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
     let data_dir_bytes: Vec<u8> = dir.as_os_str().as_bytes().to_vec();
 
     let shared = Arc::new(Shared {
-        index: holder,
+        index: RwLock::new(Arc::new(holder)),
         overlay: RwLock::new(ov),
         journal: Mutex::new(Journal {
             file: Some(jfile),
             bytes: journal_bytes,
         }),
         paused: AtomicBool::new(false),
+        rebuilding: AtomicBool::new(false),
+        pending_events: Mutex::new(Vec::new()),
+        last_rebuild_unix: AtomicU64::new(0),
         rescan_needed: AtomicBool::new(false),
         last_event_id: AtomicU64::new(if since_when == watch::SINCE_NOW { 0 } else { since_when }),
         journal_bytes: AtomicU64::new(journal_bytes),
@@ -560,6 +596,114 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
         let _ = h.join();
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Background rebuild + atomic swap
+// ---------------------------------------------------------------------------
+
+/// Kick off a full rebuild on a background thread. Returns false when a rebuild
+/// is already in flight. `rescan`-triggered rebuilds are rate limited so a
+/// burst of dropped events cannot spin.
+pub fn trigger_rebuild(shared: &Arc<Shared>, reason: &str) -> bool {
+    if reason == "rescan" {
+        let now = unix_now();
+        let last = shared.last_rebuild_unix.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 30 {
+            return false;
+        }
+    }
+    if shared
+        .rebuilding
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    shared.last_rebuild_unix.store(unix_now(), Ordering::Relaxed);
+    let shared = shared.clone();
+    let reason = reason.to_string();
+    std::thread::Builder::new()
+        .name("me-rebuild".into())
+        .spawn(move || {
+            do_rebuild(&shared, &reason);
+            shared.rebuilding.store(false, Ordering::SeqCst);
+            // Events dropped while rebuilding (or while replaying) need one
+            // more pass; the rate limit inside trigger_rebuild prevents spins.
+            if shared.rescan_needed.load(Ordering::Relaxed) {
+                trigger_rebuild(&shared, "rescan");
+            }
+        })
+        .expect("spawn rebuild thread");
+    true
+}
+
+fn do_rebuild(shared: &Arc<Shared>, reason: &str) {
+    let since = unsafe { watch::FSEventsGetCurrentEventId() };
+    let roots = shared.roots.clone();
+    let opts = crate::default_opts_for(&roots);
+    eprintln!("[me] rebuild started ({})", reason);
+    let t0 = Instant::now();
+    let built = BuiltIndex::build(&roots, &opts);
+    let meta = built.meta;
+    let path = index_path();
+    if let Err(e) = built.save(&path) {
+        eprintln!("[me] rebuild: save failed: {}", e);
+        return;
+    }
+    let new_n_entries = built.entries.len() as u32;
+    let new_n_names = built.arena_off.len() as u32 - 1;
+
+    // Reset journal, overlay and base index together. Queries take the
+    // overlay read lock, so nothing observes a half-swapped state.
+    {
+        let mut j = shared.journal.lock().unwrap();
+        let _ = std::fs::write(journal_path(), b"");
+        j.file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(journal_path())
+            .ok();
+        j.bytes = 0;
+    }
+    {
+        let mut ov = shared.overlay.write().unwrap();
+        *ov = Overlay::new(new_n_entries, new_n_names);
+        *shared.index.write().unwrap() = Arc::new(IndexHolder::Built(built));
+    }
+    shared.journal_bytes.store(0, Ordering::Relaxed);
+    shared.rescan_needed.store(false, Ordering::Relaxed);
+    shared.last_event_id.store(since, Ordering::Relaxed);
+    write_state(shared, since);
+    eprintln!(
+        "[me] rebuild done in {:.2}s: {} entries ({} names)",
+        t0.elapsed().as_secs_f64(),
+        meta.total(),
+        new_n_names
+    );
+    drop(meta);
+
+    // Replay the events that arrived while we were crawling.
+    let mut max_id = since;
+    loop {
+        let pending: Vec<(Vec<u8>, u32, u64)> = {
+            let mut g = shared.pending_events.lock().unwrap();
+            if g.is_empty() {
+                break;
+            }
+            std::mem::take(&mut *g)
+        };
+        for (_, _, id) in &pending {
+            if *id > max_id {
+                max_id = *id;
+            }
+        }
+        watch::apply_batch(shared, &pending);
+    }
+    if max_id > since {
+        shared.last_event_id.store(max_id, Ordering::Relaxed);
+        write_state(shared, max_id);
+    }
 }
 
 fn chmod_600(path: &Path) -> std::io::Result<()> {
