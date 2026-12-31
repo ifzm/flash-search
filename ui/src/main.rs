@@ -327,6 +327,11 @@ impl MeUi {
             cands.push(PathBuf::from(home).join(".local/bin/me"));
         }
         if let Some(e) = exe.as_ref() {
+            // Bundle: Contents/MacOS/me-ui + Contents/MacOS/me
+            if let Some(dir) = e.parent() {
+                cands.push(dir.join("me"));
+                cands.push(dir.join("../Resources/me"));
+            }
             // ui/target/release/me-ui -> <repo>/target/release/me
             if let Some(repo) = e.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).and_then(|p| p.parent()) {
                 cands.push(repo.join("target/release/me"));

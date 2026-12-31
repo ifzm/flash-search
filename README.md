@@ -85,13 +85,16 @@ PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 | HTTP API（keep-alive、TCP_NODELAY、单次写） | ✅ `/search` `/health` `/stats` `/pause` `/resume` `/rebuild` |
 | 拼音首字母（含 overlay 新名） | ✅ `sjbg` → 审计报告 |
 | uTools 插件（over 匹配、防抖 12ms、键盘） | ✅ `plugin/` |
-| 菜单栏托盘（Swift，5s 轮询） | ✅ `tray/Tray.swift` |
-| LaunchAgent 安装 | ✅ `scripts/install.sh` |
+| 原生搜索面板 UI（CPUI，LSUIElement 菜单栏 App、无 Dock 图标） | ✅ `ui/`（`me-ui`，全局快捷键 ⌃⌥Space、虚拟列表、右键菜单、状态条） |
+| 菜单栏托盘（旧 Swift，5s 轮询） | ✅ `tray/Tray.swift`（已被 me-ui 内置 Tray 取代） |
+| App 打包与 LaunchAgent 安装 | ✅ `scripts/build-app.sh` / `scripts/install.sh`（`dist/mac-everything.app`） |
 
 ## 快速开始
 
 ```sh
-sh scripts/install.sh     # 构建 daemon + 托盘，安装两个 LaunchAgent
+sh scripts/build-app.sh    # 构建 dist/mac-everything.app（含 daemon 与 CPUI 界面，6.8MB）
+sh scripts/install.sh      # 安装到 ~/Applications + 两个 LaunchAgent（daemon + 菜单栏 UI）
+# 或直接：open dist/mac-everything.app
 # 系统设置 → 隐私与安全性 → 完全磁盘访问 → 加入 ~/.local/bin/me
 # uTools 开发者工具导入 plugin/ 目录
 ```
@@ -137,9 +140,10 @@ src/watch.rs    FSEvents 回调（重建期缓存事件）→ apply_batch → �
 src/query.rs    v4 快路径（加速槽/倒排/前缀/拼音）+ 遗留通用引擎（多词/过滤）
 src/server.rs   keep-alive HTTP、生命周期、journal 回放、后台重建与原子切换
 src/main.rs     CLI、默认根/排除、FDA 探测、diffquery/qstat
-tray/Tray.swift 菜单栏控制器（AppKit）
+ui/             原生搜索面板（me-ui，CPUI + cpui-desktop；assets/AppIcon.icns）
+tray/Tray.swift 旧 Swift 菜单栏控制器（已被 me-ui 内置 Tray 取代）
 plugin/         uTools 插件（plugin.json + index.html）
-scripts/        安装/卸载
+scripts/        build-app.sh 打包 / install.sh 安装 / uninstall.sh 卸载
 ```
 
 ## 已知限制
