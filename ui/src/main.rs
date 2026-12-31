@@ -948,6 +948,16 @@ impl App for MeUi {
                                 .text_color(p.muted)
                                 .mono();
                             });
+                        if ui.button("").icon(IconName::Settings).ghost().small().clicked() {
+                            ui.open_window(
+                                Window::named("settings"),
+                                Options::new("mac-everything 设置")
+                                    .app_id("com.maceverything.ui")
+                                    .size(460.0, 420.0)
+                                    .resizable(false)
+                                    .centered(),
+                            );
+                        }
                     });
 
                 // ---------- results ----------
