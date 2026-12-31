@@ -11,6 +11,37 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod dock {
+    use std::ffi::c_char;
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut std::ffi::c_void;
+        fn sel_registerName(name: *const c_char) -> *mut std::ffi::c_void;
+        fn objc_msgSend();
+    }
+    pub fn set_dock_visible(visible: bool) {
+        unsafe {
+            let cls = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
+            if cls.is_null() { return; }
+            let sel_shared = sel_registerName(b"sharedApplication\0".as_ptr() as *const c_char);
+            let f_shared: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let app = f_shared(cls, sel_shared);
+            if app.is_null() { return; }
+            let sel_policy = sel_registerName(b"setActivationPolicy:\0".as_ptr() as *const c_char);
+            let f_policy: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, isize) -> bool =
+                std::mem::transmute(objc_msgSend as *const ());
+            // 0 = NSApplicationActivationPolicyRegular, 1 = Accessory
+            let _ = f_policy(app, sel_policy, if visible { 0 } else { 1 });
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+mod dock {
+    pub fn set_dock_visible(_visible: bool) {}
+}
+
 const WIN_W: f32 = 780.0;
 const LIST_PAD: f32 = 12.0;
 const EMPTY_H: f32 = 116.0;
@@ -335,6 +366,8 @@ struct MeUi {
     menu_action: Option<(usize, u8)>,
     show_disk: bool,
     show_mem: bool,
+    show_dock: bool,
+    dock_applied: Option<bool>,
     seq: u64,
     pending_seq: Option<u64>,
     req_tx: std::sync::mpsc::Sender<SearchReq>,
@@ -380,6 +413,8 @@ impl MeUi {
             menu_action: None,
             show_disk: true,
             show_mem: true,
+            show_dock: false,
+            dock_applied: None,
             seq: 0,
             pending_seq: None,
             req_tx,
@@ -514,7 +549,7 @@ impl MeUi {
     }
 
     fn save_config(&self) {
-        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_disk": self.show_disk, "show_mem": self.show_mem});
+        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit, "show_disk": self.show_disk, "show_mem": self.show_mem, "show_dock": self.show_dock});
         let _ = std::fs::write(data_dir().join("ui-config.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
     }
     fn change_shortcut(&mut self, key: &str) {
@@ -544,6 +579,7 @@ impl MeUi {
         let mut close = false;
         let mut show_disk = self.show_disk;
         let mut show_mem = self.show_mem;
+        let mut show_dock = self.show_dock;
         ui.column().w_fill().h_fill().bg(p.panel).p(22.0).gap(14.0).children(|ui| {
             ui.text("设置").text_color(p.text).text_size(17.0).font_semibold();
             ui.text("全局快捷键").text_color(p.muted).text_size(12.0);
@@ -567,6 +603,10 @@ impl MeUi {
                 ui.checkbox(&mut show_disk, "磁盘占用");
                 ui.checkbox(&mut show_mem, "内存占用");
             });
+            ui.text("入口").text_color(p.muted).text_size(12.0);
+            ui.row().gap(18.0).children(|ui| {
+                ui.checkbox(&mut show_dock, "在 Dock 显示图标（菜单栏拥挤时备用入口）");
+            });
             if !msg.is_empty() { ui.text(msg).text_color(p.accent).text_size(12.0).truncate(); }
             ui.spacer();
             ui.text("修改立即生效并写入 ui-config.json；失焦或点击条目后自动隐藏面板。")
@@ -580,6 +620,10 @@ impl MeUi {
         if show_disk != self.show_disk || show_mem != self.show_mem {
             self.show_disk = show_disk;
             self.show_mem = show_mem;
+            self.save_config();
+        }
+        if show_dock != self.show_dock {
+            self.show_dock = show_dock;
             self.save_config();
         }
         if close { ui.close_window(); }
@@ -661,6 +705,15 @@ fn tray_icon() -> cpui::Bitmap {
 impl App for MeUi {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.shortcuts.wake_with(app.waker());
+        if self.dock_applied != Some(self.show_dock) {
+            self.dock_applied = Some(self.show_dock);
+            dock::set_dock_visible(self.show_dock);
+        }
+        if app.reopened() {
+            app.show_window(Window::MAIN);
+            app.focus_window(Window::MAIN);
+            self.focus_input = true;
+        }
         if let Some(inst) = self.instance.as_ref() {
             inst.wake_with(app.waker());
             for act in inst.activations() {
@@ -715,7 +768,7 @@ impl App for MeUi {
                         Window::named("settings"),
                         Options::new("mac-everything 设置")
                             .app_id("com.maceverything.ui")
-                            .size(460.0, 370.0)
+                            .size(460.0, 420.0)
                             .resizable(false)
                             .centered(),
                     );
@@ -793,6 +846,10 @@ impl App for MeUi {
             self.shortcuts.wake_with(ui.waker());
             // Nudge the event loop once so App::update runs and sets up the tray.
             ui.waker().wake();
+        }
+        if self.dock_applied != Some(self.show_dock) {
+            self.dock_applied = Some(self.show_dock);
+            dock::set_dock_visible(self.show_dock);
         }
         let focused = ui.window_focused();
         if focused {
@@ -1216,6 +1273,7 @@ fn main() -> Result<(), cpui::Error> {
         .unwrap_or(DEFAULT_LIMIT);
     let show_disk = cfg.as_ref().and_then(|v| v.get("show_disk").and_then(|x| x.as_bool())).unwrap_or(true);
     let show_mem = cfg.as_ref().and_then(|v| v.get("show_mem").and_then(|x| x.as_bool())).unwrap_or(true);
+    let show_dock = cfg.as_ref().and_then(|v| v.get("show_dock").and_then(|x| x.as_bool())).unwrap_or(false);
     let mut candidates: Vec<String> = Vec::new();
     if let Some(p) = preferred {
         candidates.push(p);
@@ -1260,6 +1318,7 @@ fn main() -> Result<(), cpui::Error> {
     app.limit = limit;
     app.show_disk = show_disk;
     app.show_mem = show_mem;
+    app.show_dock = show_dock;
     app.instance = instance;
     cpui::run(options, app)
 }
