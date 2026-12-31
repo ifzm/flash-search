@@ -741,20 +741,15 @@ impl App for MeUi {
                             stat(ui, "索引", format!("{} 条", fmt_int(st.entries)));
                             stat(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
                             stat(ui, "内存", format!("{:.1} MB", st.mem_mb));
-                            ui.row().gap(4.0).items_center().children(|ui| {
-                                ui.text("耗时").text_color(p.faint).text_size(11.0);
-                                match self.last_ms {
-                                    Some(ms) => ui
-                                        .text(format_args!("{:.2} ms", ms))
+                            if let Some(ms) = self.last_ms {
+                                ui.row().gap(4.0).items_center().children(|ui| {
+                                    ui.text("耗时").text_color(p.faint).text_size(11.0);
+                                    ui.text(format_args!("{:.2} ms", ms))
                                         .text_color(p.accent)
                                         .text_size(11.0)
-                                        .mono(),
-                                    None => ui
-                                        .text("—")
-                                        .text_color(p.muted)
-                                        .text_size(11.0),
-                                };
-                            });
+                                        .mono();
+                                });
+                            }
                             if st.rebuilding {
                                 ui.text("后台重建中…")
                                     .text_color(p.accent)

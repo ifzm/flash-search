@@ -221,6 +221,36 @@ unsafe fn handle_events(
     }
 }
 
+/// Coalesce dropped-event bursts into one background rescan. Waits for the
+/// burst to settle first so a `cargo build` that floods FSEvents does not
+/// rebuild while directories are still being written; retries if a rebuild is
+/// already running or rate-limited.
+fn schedule_rescan(shared: &Arc<Shared>) {
+    use std::sync::atomic::AtomicBool;
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let sh = shared.clone();
+    let _ = std::thread::Builder::new()
+        .name("me-rescan".into())
+        .spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                if !sh.rescan_needed.load(Ordering::Relaxed) {
+                    break;
+                }
+                if crate::server::trigger_rebuild(&sh, "rescan") {
+                    break;
+                }
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            if sh.rescan_needed.load(Ordering::Relaxed) {
+                schedule_rescan(&sh);
+            }
+        });
+}
+
 /// Apply a batch of raw FSEvents `(path, flags, id)` tuples to the live index.
 /// Shallow paths go first so a newly created directory exists before its
 /// contents are processed.
@@ -249,11 +279,11 @@ pub fn apply_batch(shared: &Arc<Shared>, events: &[(Vec<u8>, u32, u64)]) {
         {
             shared.rescan_needed.store(true, Ordering::Relaxed);
             eprintln!(
-                "[me] watcher: dropped events ({:#x}) at {:?}; scheduling rebuild",
+                "[me] watcher: dropped events ({:#x}) at {:?}; scheduling background rescan",
                 flags,
                 String::from_utf8_lossy(path)
             );
-            crate::server::trigger_rebuild(shared, "rescan");
+            schedule_rescan(shared);
             continue;
         }
         let (root_idx, rel) = match resolve_root(&roots, path) {
