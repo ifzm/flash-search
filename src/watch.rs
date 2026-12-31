@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Mutex, OnceLock, Arc};
 
 use crate::crawl::NO_PARENT;
 use crate::index::{IndexView, LiveIndex, KIND_DIR};
@@ -76,7 +76,24 @@ extern "C" {
 
 /// Start the FSEvents stream on a dedicated thread. The callback needs `Shared`
 /// to stay alive; the thread owns an `Arc` clone for that purpose.
+static TX: OnceLock<Mutex<mpsc::Sender<Vec<(Vec<u8>, u32, u64)>>>> = OnceLock::new();
+
 pub fn spawn(shared: Arc<Shared>, since_when: u64) {
+    // FSEvents callback only enqueues; a worker coalesces and applies. This
+    // keeps the callback fast so the kernel/client never sees UserDropped
+    // just because directory relisting takes a while during heavy churn.
+    let (tx, rx) = mpsc::channel::<Vec<(Vec<u8>, u32, u64)>>();
+    let _ = TX.set(Mutex::new(tx));
+    let worker_shared = shared.clone();
+    let _ = std::thread::Builder::new().name("me-watch-worker".into()).spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let mut events = first;
+            while let Ok(more) = rx.try_recv() {
+                events.extend(more);
+            }
+            process_events(&worker_shared, events);
+        }
+    });
     let roots: Vec<String> = shared.roots.clone();
     std::thread::Builder::new()
         .name("me-watch".into())
@@ -155,7 +172,7 @@ extern "C" fn fs_callback(
 }
 
 unsafe fn handle_events(
-    shared: &Arc<Shared>,
+    _shared: &Arc<Shared>,
     num_events: usize,
     event_paths: *mut c_void,
     event_flags: *const u32,
@@ -166,7 +183,6 @@ unsafe fn handle_events(
     }
     let pp = event_paths as *const *const c_char;
     let mut events: Vec<(Vec<u8>, u32, u64)> = Vec::with_capacity(num_events);
-    let mut max_id = 0u64;
     for i in 0..num_events {
         let p = *pp.add(i);
         if p.is_null() {
@@ -175,36 +191,38 @@ unsafe fn handle_events(
         let bytes = CStr::from_ptr(p).to_bytes().to_vec();
         let flags = *event_flags.add(i);
         let id = *event_ids.add(i);
-        if id > max_id {
-            max_id = id;
-        }
         events.push((bytes, flags, id));
     }
     if events.is_empty() {
         return;
     }
+    if let Some(tx) = TX.get() {
+        if let Ok(g) = tx.lock() {
+            let _ = g.send(events);
+        }
+    }
+}
 
+fn process_events(shared: &Arc<Shared>, events: Vec<(Vec<u8>, u32, u64)>) {
+    let mut max_id = 0u64;
+    for (_, _, id) in &events {
+        if *id > max_id {
+            max_id = *id;
+        }
+    }
     if shared.rebuilding.load(Ordering::SeqCst) {
-        // A rebuild is in flight: park the events and replay them against the
-        // fresh base once the swap has happened.
         let mut g = shared.pending_events.lock().unwrap();
         if g.len() < 200_000 {
             g.extend(events);
         } else if !events.is_empty() {
-            // Too many to buffer: fall back to a rescan after the rebuild.
             shared.rescan_needed.store(true, Ordering::Relaxed);
         }
         return;
     }
-
     apply_batch(shared, &events);
     crate::server::maybe_rotate_journal(shared);
     if max_id > 0 {
         shared.last_event_id.store(max_id, Ordering::Relaxed);
-        // Throttle `state.txt` (write tmp + rename) to once per second: a
-        // burst of file churn should not rewrite metadata on every batch.
-        // A crash can lose <1s of event ids here; FSEvents redelivers from
-        // the older id on restart and `apply_batch` is an idempotent diff.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
