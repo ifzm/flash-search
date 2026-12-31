@@ -553,6 +553,22 @@ impl App for MeUi {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // The focused text input would otherwise consume Up/Down/Enter; take
+        // them first for list navigation and item activation.
+        let mut pending_enter = false;
+        if !self.results.is_empty() {
+            if ui.take_key(Key::Down) && self.selected + 1 < self.results.len() {
+                self.selected += 1;
+                self.scroll_to = Some(self.selected);
+            }
+            if ui.take_key(Key::Up) && self.selected > 0 {
+                self.selected -= 1;
+                self.scroll_to = Some(self.selected);
+            }
+            if ui.take_key(Key::Enter) {
+                pending_enter = true;
+            }
+        }
         let p = Palette::for_ui(ui);
         if !self.positioned {
             self.positioned = true;
@@ -902,22 +918,8 @@ impl App for MeUi {
             ui.hide_window();
             self.had_focus = false;
         }
-        if !self.results.is_empty() {
-            if ui.key_pressed(Key::Down) {
-                if self.selected + 1 < self.results.len() {
-                    self.selected += 1;
-                    self.scroll_to = Some(self.selected);
-                }
-            }
-            if ui.key_pressed(Key::Up) {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                    self.scroll_to = Some(self.selected);
-                }
-            }
-            if ui.key_pressed(Key::Enter) {
-                self.do_open(self.selected, false);
-            }
+        if pending_enter && !self.results.is_empty() {
+            self.do_open(self.selected, false);
         }
         self.run_menu_action();
     }
