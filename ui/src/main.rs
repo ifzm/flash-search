@@ -379,6 +379,7 @@ struct FlashUi {
     woke: bool,
     positioned: bool,
     logo: Option<cpui::Bitmap>,
+    about_icon: Option<cpui::Bitmap>,
     had_focus: bool,
     hide_after_open: bool,
     blur_since: Option<Instant>,
@@ -432,6 +433,7 @@ impl FlashUi {
             woke: false,
             positioned: false,
             logo: cpui::Bitmap::from_png(include_bytes!("logo-128.png")).ok(),
+            about_icon: cpui::Bitmap::from_png(include_bytes!("../../assets/icon-256.png")).ok(),
             had_focus: false,
             hide_after_open: false,
             blur_since: None,
@@ -674,7 +676,7 @@ impl FlashUi {
                             ui.row().px(6.0).pb(8.0).gap(6.0).items_center().children(|ui| {
                                 ui.text("设置").text_color(p.text).text_size(14.0).font_semibold();
                             });
-                            for (idx, label, icon) in [(0usize, "快捷键", IconName::Keyboard), (1, "搜索结果", IconName::Search), (2, "状态栏", IconName::PanelBottom), (3, "入口", IconName::Compass)] {
+                            for (idx, label, icon) in [(0usize, "快捷键", IconName::Keyboard), (1, "搜索结果", IconName::Search), (2, "状态栏", IconName::PanelBottom), (3, "入口", IconName::Compass), (4, "关于", IconName::Info)] {
                                 let active = section == idx;
                                 let (_, nav) = ui
                                     .row()
@@ -712,7 +714,7 @@ impl FlashUi {
                         .p(20.0)
                         .gap(10.0)
                         .children(|ui| {
-                            let title = ["快捷键", "搜索结果", "状态栏", "入口"][section.min(3)];
+                            let title = ["快捷键", "搜索结果", "状态栏", "入口", "关于"][section.min(4)];
                             ui.text(title).text_color(p.text).text_size(14.0).font_semibold();
                             match section {
                                 0 => {
@@ -850,7 +852,7 @@ impl FlashUi {
                                         if row.clicked() { *val = !on; }
                                     }
                                 }
-                                _ => {
+                                3 => {
                                     ui.text("额外入口").text_color(p.muted).text_size(12.0);
                                     let on = show_dock;
                                     let (_, row) = ui
@@ -880,6 +882,42 @@ impl FlashUi {
                                         });
                                     if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
                                     if row.clicked() { show_dock = !on; }
+                                }
+                                4 => {
+                                    ui.column().w_fill().items_center().gap(8.0).pt(18.0).children(|ui| {
+                                        if let Some(ic) = self.about_icon.as_ref() {
+                                            ui.image(ic).w(84.0).h(84.0);
+                                        }
+                                        ui.text("Flash Search").text_color(p.text).text_size(18.0).font_bold();
+                                        ui.text("闪电搜索 · 极速全盘文件搜索").text_color(p.muted).text_size(12.0);
+                                        ui.text(format!("版本 {}  ·  MIT License  ·  Rust + CPUI", env!("CARGO_PKG_VERSION")))
+                                            .text_color(p.faint)
+                                            .text_size(11.5);
+                                        let (_, link) = ui
+                                            .row()
+                                            .mt(6.0)
+                                            .px(10.0)
+                                            .h(30.0)
+                                            .items_center()
+                                            .rounded(7.0)
+                                            .bg(p.kbd)
+                                            .hover(|s| s.bg(p.row_hover))
+                                            .children_with_response(|ui| {
+                                                ui.icon(IconName::GitBranch)
+                                                    .size(14.0)
+                                                    .text_color(p.muted);
+                                                ui.text("github.com/ifzm/flash-search")
+                                                    .text_color(p.accent)
+                                                    .text_size(12.0)
+                                                    .mono();
+                                            });
+                                        if link.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                        if link.clicked() {
+                                            let _ = std::process::Command::new("open")
+                                                .arg("https://github.com/ifzm/flash-search")
+                                                .spawn();
+                                        }
+                                    });
                                 }
                             }
                             if !msg.is_empty() {
@@ -1775,7 +1813,7 @@ fn main() -> Result<(), cpui::Error> {
     app.auto_settings = std::env::var("FS_OPEN_SETTINGS").is_ok();
     if let Ok(sec) = std::env::var("FS_SETTINGS_SECTION") {
         if let Ok(n) = sec.parse::<usize>() {
-            app.settings_section = n.min(3);
+            app.settings_section = n.min(4);
         }
     }
     cpui::run(options, app)
