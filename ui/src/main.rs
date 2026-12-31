@@ -1591,10 +1591,12 @@ fn main() -> Result<(), cpui::Error> {
     dark_theme.muted_foreground = Color::hex(0x636b78);
     dark_theme.font_size = 16.0;
     dark_theme.font_size_sm = 12.5;
+    dark_theme.control_height_sm = 30.0;
     let mut light_theme = cpui::Theme::light();
     light_theme.muted_foreground = Color::hex(0x9aa1ad);
     light_theme.font_size = 16.0;
     light_theme.font_size_sm = 12.5;
+    light_theme.control_height_sm = 30.0;
     let options = Options::new("mac-everything")
         .themes(light_theme, dark_theme)
         .app_id("com.maceverything.ui")
