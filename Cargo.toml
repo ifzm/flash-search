@@ -1,0 +1,20 @@
+[package]
+name = "mac-everything"
+version = "0.1.0"
+edition = "2021"
+description = "Everything-style whole-disk file search for macOS, with a uTools front-end"
+
+[[bin]]
+name = "me"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+memchr = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,22 @@
+{
+  "pluginName": "mac-everything",
+  "pluginDesc": "全盘文件秒搜：自建索引，不依赖 Spotlight",
+  "version": "0.1.0",
+  "main": "index.html",
+  "features": [
+    {
+      "code": "me-search",
+      "explain": "全盘文件搜索",
+      "cmds": [
+        "全盘搜索",
+        {
+          "type": "over",
+          "label": "全盘搜索",
+          "minLength": 1,
+          "maxLength": 200,
+          "exclude": "/\\n|\\t/"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>mac-everything</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+    color: #1c1c1e; background: transparent; }
+  @media (prefers-color-scheme: dark) { html, body { color: #f2f2f7; } }
+
+  #wrap { display: flex; flex-direction: column; height: 100%; box-sizing: border-box; padding: 0 0 6px; }
+  #bar { display: flex; align-items: center; gap: 8px; padding: 8px 14px 6px; }
+  #q { flex: 1; border: none; outline: none; background: transparent; font-size: 15px;
+       color: inherit; padding: 4px 0; }
+  #q::placeholder { opacity: .45; }
+  #meta { font-size: 11px; opacity: .55; white-space: nowrap; }
+
+  #list { flex: 1; overflow-y: auto; padding: 0 6px; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px;
+         cursor: default; }
+  .row.sel { background: rgba(10, 132, 255, .16); }
+  .row.sel .name { color: #0a84ff; }
+  .tag { flex: none; width: 26px; height: 18px; border-radius: 4px; font-size: 10px; font-weight: 600;
+         display: flex; align-items: center; justify-content: center; letter-spacing: .3px;
+         background: rgba(120,120,128,.18); opacity: .8; }
+  .tag.img { background: rgba(48,209,88,.20); }
+  .tag.dir { background: rgba(10,132,255,.20); }
+  .body { min-width: 0; flex: 1; }
+  .name { font-size: 13.5px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .path { font-size: 11px; opacity: .52; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          direction: rtl; text-align: left; }
+  .name b { font-weight: 600; color: #0a84ff; }
+
+  #empty { padding: 26px 16px; text-align: center; font-size: 12px; opacity: .55; line-height: 1.7; }
+  #foot { display: flex; gap: 14px; padding: 6px 16px 0; font-size: 11px; opacity: .45; }
+  kbd { font-family: inherit; font-size: 10px; border: 1px solid currentColor; border-radius: 3px;
+        padding: 0 3px; opacity: .8; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="bar">
+    <input id="q" placeholder="输入文件名，空格分隔多个关键词…" autocomplete="off" spellcheck="false" />
+    <span id="meta"></span>
+  </div>
+  <div id="list"></div>
+  <div id="empty" hidden></div>
+  <div id="foot">
+    <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+    <span><kbd>Enter</kbd> 打开</span>
+    <span><kbd>⌘</kbd><kbd>Enter</kbd> 在 Finder 中显示</span>
+    <span><kbd>⌘</kbd><kbd>C</kbd> 复制路径</span>
+  </div>
+</div>
+<script>
+(function () {
+  const fs = require('fs');
+  const http = require('http');
+  const os = require('os');
+  const path = require('path');
+
+  const ENDPOINT = path.join(os.homedir(), 'Library', 'Application Support', 'mac-everything', 'endpoint.json');
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 2 });
+
+  const $q = document.getElementById('q');
+  const $list = document.getElementById('list');
+  const $meta = document.getElementById('meta');
+  const $empty = document.getElementById('empty');
+  const $foot = document.getElementById('foot');
+
+  let endpoint = null;      // {port, token}
+  let seq = 0;              // drops stale responses
+  let timer = null;
+  let hits = [];
+  let sel = 0;
+  let lastQuery = '';
+
+  function loadEndpoint() {
+    try {
+      const raw = fs.readFileSync(ENDPOINT, 'utf8');
+      const j = JSON.parse(raw);
+      if (j.port && j.token) { endpoint = { port: j.port, token: j.token }; return true; }
+    } catch (e) { /* not running */ }
+    endpoint = null;
+    return false;
+  }
+
+  function api(pathname, cb) {
+    if (!endpoint && !loadEndpoint()) return cb(new Error('daemon not running'));
+    const opts = {
+      host: '127.0.0.1', port: endpoint.port, path: pathname, method: 'GET',
+      agent, headers: { Authorization: 'Bearer ' + endpoint.token }
+    };
+    const req = http.get(opts, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => body += d);
+      res.on('end', () => {
+        if (res.statusCode === 401) {
+          // token rotated: reload endpoint and retry once
+          if (loadEndpoint()) return api(pathname, cb);
+          return cb(new Error('unauthorized'));
+        }
+        try { cb(null, JSON.parse(body)); } catch (e) { cb(e); }
+      });
+    });
+    req.on('error', (e) => { endpoint = null; cb(e); });
+    req.setTimeout(2000, () => { req.destroy(new Error('timeout')); });
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
+
+  function highlight(name, query) {
+    // Bold the first query token inside the name, case-insensitively.
+    const tokens = query.trim().split(/\s+/).filter((t) => !t.includes(':') && !t.startsWith('!') && !t.startsWith('^'));
+    const t = tokens.sort((a, b) => b.length - a.length)[0];
+    if (!t) return esc(name);
+    const i = name.toLowerCase().indexOf(t.toLowerCase());
+    if (i < 0) return esc(name);
+    return esc(name.slice(0, i)) + '<b>' + esc(name.slice(i, i + t.length)) + '</b>' + esc(name.slice(i + t.length));
+  }
+
+  const IMG_EXT = new Set(['png','jpg','jpeg','gif','webp','heic','bmp','tiff','svg','ico','psd','ai']);
+
+  function tagFor(h) {
+    if (h.kind === 'dir') return { text: 'DIR', cls: 'dir' };
+    if (h.kind === 'link') return { text: 'LNK', cls: '' };
+    const ext = (h.name.split('.').pop() || '').toLowerCase();
+    const known = ['pdf','doc','docx','xls','xlsx','ppt','pptx','key','pages','numbers','md','txt','zip','rar','7z','dmg','mp4','mov','mp3','wav','rs','js','ts','py','go','swift','json','yml','yaml','html','css'];
+    if (IMG_EXT.has(ext)) return { text: (ext || 'img').slice(0, 4).toUpperCase(), cls: 'img' };
+    if (known.includes(ext)) return { text: ext.slice(0, 4).toUpperCase(), cls: '' };
+    return { text: 'FILE', cls: '' };
+  }
+
+  function baseName(p) {
+    const i = p.lastIndexOf('/');
+    return i > 0 ? p.slice(0, i) : '/';
+  }
+
+  function render() {
+    const q = lastQuery;
+    if (!hits.length) {
+      $list.innerHTML = '';
+      $foot.style.visibility = 'hidden';
+      $empty.hidden = false;
+      $empty.innerHTML = lastQuery ? '没有匹配的文件' : '输入关键词开始搜索<br><span style="opacity:.7">支持 ext:pdf、in:~/Downloads、^前缀、后缀$、!排除</span>';
+      return;
+    }
+    $foot.style.visibility = 'visible';
+    $empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    hits.forEach((h, i) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (i === sel ? ' sel' : '');
+      const tag = tagFor(h);
+      row.innerHTML =
+        '<span class="tag ' + tag.cls + '">' + tag.text + '</span>' +
+        '<div class="body"><div class="name">' + highlight(h.name, q) + '</div>' +
+        '<div class="path">' + esc(baseName(h.path)) + '</div></div>';
+      row.addEventListener('mousemove', () => { if (sel !== i) { sel = i; paintSel(); } });
+      row.addEventListener('click', () => { sel = i; paintSel(); openSelected(); });
+      frag.appendChild(row);
+    });
+    $list.innerHTML = '';
+    $list.appendChild(frag);
+    paintSel();
+  }
+
+  function paintSel() {
+    const rows = $list.children;
+    for (let i = 0; i < rows.length; i++) rows[i].classList.toggle('sel', i === sel);
+    const cur = rows[sel];
+    if (cur) cur.scrollIntoView({ block: 'nearest' });
+  }
+
+  function doSearch(q) {
+    lastQuery = q;
+    if (!q.trim()) { hits = []; $meta.textContent = ''; render(); return; }
+    const my = ++seq;
+    const t0 = performance.now();
+    api('/search?limit=50&q=' + encodeURIComponent(q), (err, res) => {
+      if (my !== seq) return; // superseded by a newer keystroke
+      if (err) {
+        hits = []; $meta.textContent = '';
+        $list.innerHTML = '';
+        $foot.style.visibility = 'hidden';
+        $empty.hidden = false;
+        $empty.innerHTML = '搜索服务未运行<br><span style="opacity:.7">在终端执行 <code>me serve</code>，或运行安装脚本注册登录项</span>';
+        return;
+      }
+      hits = res.hits || [];
+      sel = 0;
+      const ms = (performance.now() - t0).toFixed(0);
+      $meta.textContent = (res.total > hits.length ? res.total + ' 条匹配 · ' : '') + res.took_ms.toFixed(1) + 'ms · 往返 ' + ms + 'ms';
+      render();
+    });
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(() => doSearch($q.value), 28);
+  }
+
+  function openSelected(reveal) {
+    const h = hits[sel];
+    if (!h) return;
+    if (reveal) utools.shellShowItemInFolder(h.path);
+    else utools.shellOpenPath(h.path);
+    utools.hideMainWindow();
+  }
+
+  $q.addEventListener('input', schedule);
+  $q.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (sel < hits.length - 1) { sel++; paintSel(); } }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (sel > 0) { sel--; paintSel(); } }
+    else if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      openSelected(e.metaKey || e.ctrlKey);
+    } else if (e.key === 'c' && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+      const h = hits[sel];
+      if (h) { e.preventDefault(); utools.copyText(h.path); }
+    }
+  });
+
+  function enter(payload) {
+    if (typeof payload === 'string') { $q.value = payload; doSearch(payload); }
+    $q.focus();
+    $q.select();
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    loadEndpoint();
+    if (window.utools && utools.onPluginEnter) {
+      utools.onPluginEnter(({ payload }) => enter(payload));
+    }
+    enter('');
+  });
+})();
+</script>
+</body>
+</html>
