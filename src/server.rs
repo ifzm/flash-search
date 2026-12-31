@@ -100,6 +100,112 @@ pub fn state_path() -> PathBuf {
     data_dir().join("state.txt")
 }
 
+
+/// Current journal segment size that triggers a rotation (default 32MB).
+pub fn journal_segment_limit() -> u64 {
+    let mb = std::env::var("ME_JOURNAL_SEG_MB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(32.0);
+    (mb * 1024.0 * 1024.0) as u64
+}
+
+/// Total archived journal bytes that trigger a compaction rebuild (default 128MB).
+pub fn journal_archive_limit() -> u64 {
+    let mb = std::env::var("ME_JOURNAL_ARCHIVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(128.0);
+    (mb * 1024.0 * 1024.0) as u64
+}
+
+/// Archived journal segments (`journal.<n>.bin`), sorted by index.
+pub fn journal_segments(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let mut out: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if let Some(rest) = name.strip_prefix("journal.") {
+                if let Some(num) = rest.strip_suffix(".bin") {
+                    if let Ok(n) = num.parse::<u32>() {
+                        out.push((n, e.path()));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|(n, _)| *n);
+    out
+}
+
+pub fn journal_archived_bytes(dir: &Path) -> u64 {
+    journal_segments(dir)
+        .iter()
+        .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum()
+}
+
+pub fn remove_journal_archives(dir: &Path) {
+    for (_, p) in journal_segments(dir) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Rotate the active journal into an immutable archive segment when it hits
+/// the segment limit. This is the incremental compaction: no crawl and no
+/// index rewrite. A full background rebuild is only scheduled when the total
+/// archived volume or the overlay gets large.
+pub fn maybe_rotate_journal(shared: &Arc<Shared>) {
+    let limit = journal_segment_limit();
+    {
+        let j = shared.journal.lock().unwrap();
+        if j.bytes < limit {
+            return;
+        }
+    }
+    let dir = data_dir();
+    let mut segs = journal_segments(&dir);
+    let next = segs.iter().map(|(n, _)| *n).max().unwrap_or(0) + 1;
+    let mut j = shared.journal.lock().unwrap();
+    if j.bytes < limit {
+        return;
+    }
+    // Make the segment durable before sealing it (one sync per ~32MB, rare).
+    if let Some(f) = j.file.as_ref() {
+        let _ = f.sync_data();
+    }
+    let dst = dir.join(format!("journal.{}.bin", next));
+    if std::fs::rename(journal_path(), &dst).is_err() {
+        return;
+    }
+    j.file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path())
+        .ok();
+    j.bytes = 0;
+    shared.journal_bytes.store(0, Ordering::Relaxed);
+    write_state(shared, shared.last_event_id.load(Ordering::Relaxed));
+    let archived: u64 = segs
+        .iter()
+        .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum::<u64>()
+        + std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    segs.push((next, dst));
+    let overlay_big = {
+        let ov = shared.overlay.read().unwrap();
+        ov.entries.len() > 300_000 || ov.names.len() > 200_000
+    };
+    drop(j);
+    if archived > journal_archive_limit() || overlay_big {
+        // Fold the accumulated segments into a fresh base in the background.
+        trigger_rebuild(shared, "journal");
+    }
+}
+
 pub fn rebuild_flag_path() -> PathBuf {
     data_dir().join("rebuild.flag")
 }
@@ -577,10 +683,14 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
 
     let flag = rebuild_flag_path();
     let (saved_id, saved_jlen) = read_state();
-    // A journal that has grown large is cheaper to fold by re-crawling than
-    // to replay.
-    const JOURNAL_REBUILD_LIMIT: u64 = 32 * 1024 * 1024;
-    let mut rebuild = rebuild || flag.exists() || !idx_path.exists() || saved_jlen > JOURNAL_REBUILD_LIMIT;
+    // Journals are archived in ~32MB segments instead of forcing a full
+    // rebuild on rotation; only an oversized segment or too many archive
+    // bytes trigger a compacting rebuild.
+    let mut rebuild = rebuild
+        || flag.exists()
+        || !idx_path.exists()
+        || saved_jlen > journal_segment_limit()
+        || journal_archived_bytes(&dir) > journal_archive_limit();
     let _ = std::fs::remove_file(&flag);
     // Open the mapped index up front: an old-format or corrupted file must
     // lead to a rebuild, not to a crash loop.
@@ -618,6 +728,7 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
         built.save(&idx_path)?;
         // Fresh base: no journal to replay.
         let _ = std::fs::write(&jpath, b"");
+        remove_journal_archives(&dir);
         let _ = std::fs::write(state_path(), format!("{} 0\n", since));
         since_when = since;
         // Reopen read-only mapped: keeps idle RSS at ~mmap-working-set instead
@@ -637,6 +748,20 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
     let mut ov = Overlay::new(base_entries, base_names);
     let mut journal_bytes = 0u64;
     if !rebuild {
+        // Replay archived segments in order, then the active journal.
+        for (_, seg) in journal_segments(&dir) {
+            if let Ok(bytes) = std::fs::read(&seg) {
+                let consumed = overlay::replay(&bytes, &view, &mut ov);
+                if consumed != bytes.len() {
+                    eprintln!(
+                        "[me] startup: archive {} truncated ({} of {} bytes)",
+                        seg.display(),
+                        consumed,
+                        bytes.len()
+                    );
+                }
+            }
+        }
         if let Ok(bytes) = std::fs::read(&jpath) {
             let valid = bytes.len().min(saved_jlen as usize);
             let consumed = overlay::replay(&bytes[..valid], &view, &mut ov);
@@ -801,6 +926,8 @@ fn do_rebuild(shared: &Arc<Shared>, reason: &str) {
     {
         let mut j = shared.journal.lock().unwrap();
         let _ = std::fs::write(journal_path(), b"");
+        let dd = data_dir();
+        remove_journal_archives(&dd);
         j.file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

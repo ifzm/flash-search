@@ -33,17 +33,17 @@ macOS 上的 Everything：自建全盘文件名索引（`getattrlistbulk` 并行
 
 端到端（keep-alive HTTP 回环，含请求解析、JSON、线程唤醒）：`in:/` 70µs、`config` 65µs、`in:/Users` 75µs、`readme` 126µs；绝大多数查询 p50 在 40–130µs。
 
-其它：进程冷启动 ~7ms 到 endpoint 可读、~8ms 可应答、首查端到端 ~0.7ms（实测见 `../docs/runtime-bench.md`）；启动后 RSS 31–47MB，查询后 RSS ~76–125MB（其中绝大部分是 mmap 索引的干净文件页 + 共享库，物理 footprint 仅 **6–12MB**，Activity Monitor 口径）；FSEvents 增量可见 83–150ms；后台重建 ~17s（爬取 12.5s + 8 线程 n-gram/长词 3.4s + 写盘 0.2s）期间查询 p50 0.12ms 不中断，峰值 RSS ~916MB；重建/首建完成后用只读 mmap 替换内存中的构建索引（常驻 RSS 回落到 ~396MB、物理 footprint ~4MB）；索引 416.4MB（v12 分区表）；二进制 1.2MB。
+其它：进程冷启动 ~7ms 到 endpoint 可读、~8ms 可应答、首查端到端 ~0.7ms（实测见 `../docs/runtime-bench.md`）；启动后 RSS 31–47MB，查询后 RSS ~76–125MB（其中绝大部分是 mmap 索引的干净文件页 + 共享库，物理 footprint 仅 **6–12MB**，Activity Monitor 口径）；FSEvents 增量可见 83–150ms；后台重建 ~17s（爬取 12.5s + 8 线程 n-gram/长词 3.4s + 写盘 0.2s）期间查询 p50 0.12ms 不中断，峰值 RSS ~916MB；重建/首建完成后用只读 mmap 替换内存中的构建索引（常驻 RSS 回落到 ~396MB、物理 footprint ~4MB）；索引 382.8MB（v13 分区表）；二进制 1.2MB。
 
 **现在**：所有 25 类查询（单/多词、类型过滤、前缀/后缀/否定、扩展名、拼音、`in:` 任意范围）全部亚毫秒（p50 0.062ms / p95 0.28ms / max 0.57ms）；相对旧引擎 p50 39×、p95 21×，短词/类型/in 类 100–3300×。剩余延迟主要在 HTTP/uTools 侧（端到端 40–130µs）。
 
-## 引擎结构（v12 分区表索引）
+## 引擎结构（v13 分区表索引）
 
 ```
 header 128B + section table（每节 8 字节对齐）
 ARENA/ARENA_OFF        小写名字扁平字节串（NUL 分隔）
 PY_ARENA/PY_OFF        拼音首字母列（小写，NUL 分隔）
-NAMES_BLOB/NAMES_OFF   原始大小写名字（显示）
+NAMES_BLOB/NAMES_OFF   仅混合大小写原名（72.7% 纯小写名字直接用 ARENA 切片，sentinel 共享）
 ENTRIES                [Entry; n] 24B 定长
 RANK/IDS               名字 CSR（entries_for_name）
 CHILD_RANK/CHILD_IDS   父目录 CSR（目录 diff / in: 子树枚举）
@@ -123,7 +123,7 @@ GET /pause | /resume | /rebuild
 
 ## 数据文件
 
-`index.bin`（v12 分区表，416MB）· `journal.bin`（varint 增量）· `state.txt`（event id + journal 有效长度）· `endpoint.json` · `rebuild.flag` · `instance.lock`。旧版本/损坏索引启动时自动重建；journal 越界记录回放时截断，不 panic。
+`index.bin`（v13 分区表，382.8MB）· `journal.bin`（varint 增量活动段）+ `journal.<n>.bin`（归档段，满 32MB 轮转）· `state.txt`（event id + 活动 journal 有效长度）· `endpoint.json` · `rebuild.flag` · `instance.lock`。旧版本/损坏索引启动时自动重建；journal 越界记录回放时截断，不 panic。
 
 ## 目录
 
@@ -131,7 +131,7 @@ GET /pause | /resume | /rebuild
 src/sys.rs      getattrlistbulk FFI 与记录解析
 src/crawl.rs    并行爬取（任务队列、目录 fd 传递、局部名字驻留）
 src/ngram.rs    n-gram 构建（FxHash、1..4 字节倒排、1–12 字节加速槽、BYTEK、拼音重叠计数）与只读视图
-src/index.rs    v12 分区表格式、mmap、构建、前后缀表、kind CSR、DFS/子树/每 kind 子树/LEN 序、LiveIndex
+src/index.rs    v13 分区表格式、mmap、构建、前后缀表、kind CSR、DFS/子树/每 kind 子树/LEN 序、LiveIndex
 src/overlay.rs  overlay（添加/墓碑/更新/拼音/delta）+ journal 编解码与越界截断
 src/watch.rs    FSEvents 回调（重建期缓存事件）→ apply_batch → 幂等 diff
 src/query.rs    v4 快路径（加速槽/倒排/前缀/拼音）+ 遗留通用引擎（多词/过滤）

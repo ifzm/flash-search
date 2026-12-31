@@ -381,7 +381,10 @@ fn rd_u64(b: &[u8], o: usize) -> u64 {
 pub fn replay(bytes: &[u8], base: &IndexView, ov: &mut Overlay) -> usize {
     let mut p = 0usize;
     let n = bytes.len();
-    let mut added: u32 = 0;
+    // Cumulative overlay additions across segments: `ov.entries` only grows
+    // (deletes don't remove entries), so its length is the starting id offset
+    // when replaying an archived segment after earlier ones.
+    let mut added: u32 = ov.entries.len() as u32;
     let base_n = ov.base_n_entries;
     let limit_eid = move |added: u32| base_n + added;
     while p < n {

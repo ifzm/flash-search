@@ -121,8 +121,8 @@ const G_COUNT: u32 = G_LONG_SEC_BASE + 2 * crate::ngram::LONG_LENS as u32;
 const GRAM_BASE: u32 = 128; // name n-grams group: 128..
 const PY_GRAM_BASE: u32 = 256; // pinyin n-grams group: 256..
 
-const MAGIC: &[u8; 8] = b"MEIDX12\0";
-const VERSION: u32 = 12;
+const MAGIC: &[u8; 8] = b"MEIDX13\0";
+const VERSION: u32 = 13;
 const TABLE_HEADER: usize = 128;
 const SECTION_REC: usize = 24;
 
@@ -216,13 +216,26 @@ impl<'a> IndexView<'a> {
         &self.py_arena[a..b - 1]
     }
 
+    /// Original-case name bytes. 72% of unique names are already lowercase, so
+    /// `names_off` is `u32::MAX` for them (share the lowercase arena slice);
+    /// mixed-case originals live in `names_blob` with `(offset << 8) | len`.
+    #[inline]
+    pub fn name_orig(&self, id: u32) -> &'a [u8] {
+        let v = self.names_off[id as usize];
+        if v == u32::MAX {
+            self.name_bytes(id)
+        } else {
+            let off = (v >> 8) as usize;
+            let len = (v & 0xFF) as usize;
+            &self.names_blob[off..off + len]
+        }
+    }
+
     /// Original-case name for display.
     #[inline]
     pub fn name_str(&self, id: u32) -> &'a str {
-        let a = self.names_off[id as usize] as usize;
-        let b = self.names_off[id as usize + 1] as usize;
         // Names were lossily converted to UTF-8 at crawl time.
-        unsafe { std::str::from_utf8_unchecked(&self.names_blob[a..b - 1]) }
+        unsafe { std::str::from_utf8_unchecked(self.name_orig(id)) }
     }
 
     /// Number of base entries carrying name `id` (from the CSR offsets).
@@ -437,8 +450,10 @@ impl BuiltIndex {
         let mut arena_off = Vec::with_capacity(names.len() + 1);
         let mut py_arena: Vec<u8> = Vec::new();
         let mut py_off: Vec<u32> = Vec::with_capacity(names.len() + 1);
-        let mut names_blob = Vec::with_capacity(names.len() * 24);
-        let mut names_off = Vec::with_capacity(names.len() + 1);
+        // Mixed-case originals only: pure-lowercase names (the majority) are
+        // byte-identical to their lowercase arena entry and store a sentinel.
+        let mut names_blob: Vec<u8> = Vec::with_capacity(names.len() * 8);
+        let mut names_off: Vec<u32> = Vec::with_capacity(names.len());
         for n in &names {
             arena_off.push(arena.len() as u32);
             // Lowercased copy: the match engine works on this flat buffer.
@@ -449,13 +464,24 @@ impl BuiltIndex {
             py_arena.extend_from_slice(&crate::overlay::pinyin_initials(n));
             py_arena.push(0);
 
-            names_off.push(names_blob.len() as u32);
-            names_blob.extend_from_slice(n.as_bytes());
-            names_blob.push(0);
+            if n.as_bytes().iter().any(|b| b.is_ascii_uppercase()) {
+                let off = names_blob.len();
+                let len = n.len();
+                assert!(off <= 0xFF_FFFF && len <= 255, "name blob overflow: off={} len={}", off, len);
+                names_blob.extend_from_slice(n.as_bytes());
+                names_off.push(((off as u32) << 8) | len as u32);
+            } else {
+                names_off.push(u32::MAX);
+            }
         }
         arena_off.push(arena.len() as u32);
         py_off.push(py_arena.len() as u32);
-        names_off.push(names_blob.len() as u32);
+        // Name ids sorted by original bytes, for exact lookups (done while the
+        // original strings are still available).
+        let mut sorted_names: Vec<u32> = (0..names.len() as u32).collect();
+        sorted_names.sort_unstable_by(|&a, &b| {
+            names[a as usize].as_bytes().cmp(names[b as usize].as_bytes())
+        });
         drop(names);
         stage!("arenas");
 
@@ -608,19 +634,6 @@ impl BuiltIndex {
                 let lb = ao[b as usize + 1] - ao[b as usize];
                 la.cmp(&lb).then_with(|| b.cmp(&a))
             });
-        }
-
-        // Name ids sorted by original bytes, for exact lookups.
-        let mut sorted_names: Vec<u32> = (0..n_names as u32).collect();
-        {
-            let blob = &names_blob;
-            let offs = &names_off;
-            let name = |id: u32| -> &[u8] {
-                let a = offs[id as usize] as usize;
-                let b = offs[id as usize + 1] as usize;
-                &blob[a..b - 1]
-            };
-            sorted_names.sort_unstable_by(|&a, &b| name(a).cmp(name(b)));
         }
 
         stage!("sorted names");

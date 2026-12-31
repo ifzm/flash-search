@@ -198,6 +198,7 @@ unsafe fn handle_events(
     }
 
     apply_batch(shared, &events);
+    crate::server::maybe_rotate_journal(shared);
     if max_id > 0 {
         shared.last_event_id.store(max_id, Ordering::Relaxed);
         // Throttle `state.txt` (write tmp + rename) to once per second: a

@@ -301,6 +301,7 @@ fn cmd_index(args: &[String]) {
             println!("saved {}", path.display());
             if let Some(parent) = path.parent() {
                 let _ = std::fs::write(parent.join("journal.bin"), b"");
+                server::remove_journal_archives(parent);
                 let _ = std::fs::write(parent.join("state.txt"), format!("{} 0\n", since));
             }
         }
