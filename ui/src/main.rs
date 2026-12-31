@@ -670,36 +670,10 @@ impl MeUi {
 }
 
 fn tray_icon() -> cpui::Bitmap {
-    // 32x32 template icon: lens ring + handle + bolt, black + alpha only.
-    let mut px = vec![0u8; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let dx = fx - 12.8;
-            let dy = fy - 12.3;
-            let d = (dx * dx + dy * dy).sqrt();
-            let mut on = (d - 8.4).abs() <= 1.9;
-            // handle
-            let hx = fx - 20.2;
-            let hy = fy - 19.7;
-            if hx > 0.0 && hy > 0.0 && (hx - hy).abs() < 2.0 && hx < 10.0 && hy < 10.0 {
-                on = true;
-            }
-            // bolt (simple polygon around center)
-            let bx = fx - 12.8;
-            let by = fy - 12.3;
-            if (bx > -1.6 && bx < 2.4 && by > -5.2 && by < 1.2 && bx < 0.6 - by * 0.25)
-                || (bx > -2.6 && bx < 1.2 && by > -1.2 && by < 5.4 && bx > 0.4 - by * 0.25)
-            {
-                on = true;
-            }
-            if on {
-                let i = ((y * 32 + x) * 4) as usize;
-                px[i + 3] = 255;
-            }
-        }
-    }
-    cpui::Bitmap::from_rgba(32, 32, px).expect("bitmap")
+    // 128x128 supersampled template (black + alpha only): the menu bar scales
+    // it down to 16-18pt with area averaging, keeping the vector edges crisp.
+    cpui::Bitmap::from_png(include_bytes!("tray-128.png"))
+        .unwrap_or_else(|_| cpui::Bitmap::from_rgba(1, 1, vec![0, 0, 0, 0]).expect("bitmap"))
 }
 
 impl App for MeUi {
@@ -948,7 +922,22 @@ impl App for MeUi {
                                 .text_color(p.muted)
                                 .mono();
                             });
-                        if ui.button("").icon(IconName::Settings).ghost().small().clicked() {
+                        let (_, gear) = ui
+                            .row()
+                            .w(28.0)
+                            .h(28.0)
+                            .items_center()
+                            .justify_center()
+                            .rounded(7.0)
+                            .bg(p.kbd)
+                            .hover(|s| s.bg(p.row_hover))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Settings)
+                                    .size(15.0)
+                                    .text_color(p.muted);
+                            });
+                        if gear.clicked() {
+                            ui.set_cursor(CursorIcon::Pointer);
                             ui.open_window(
                                 Window::named("settings"),
                                 Options::new("mac-everything 设置")
