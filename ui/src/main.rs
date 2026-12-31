@@ -919,6 +919,7 @@ impl FlashUi {
                                         }
                                     });
                                 }
+                                _ => {}
                             }
                             if !msg.is_empty() {
                                 ui.text(msg).text_color(p.accent).text_size(11.0).truncate();
