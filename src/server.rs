@@ -898,9 +898,22 @@ fn do_rebuild(shared: &Arc<Shared>, reason: &str) {
     let since = unsafe { watch::FSEventsGetCurrentEventId() };
     let roots = shared.roots.clone();
     let opts = crate::default_opts_for(&roots);
-    eprintln!("[me] rebuild started ({})", reason);
     let t0 = Instant::now();
-    let built = BuiltIndex::build(&roots, &opts);
+    let built = if reason == "journal" {
+        // Journal segments / overlay accumulated: fold the live in-memory view
+        // into a fresh base without re-crawling the filesystem.
+        eprintln!("[me] compact started (merge live index, no crawl)");
+        let holder = shared.index.read().unwrap().clone();
+        let ov = shared.overlay.read().unwrap();
+        let live = LiveIndex {
+            base: holder.view(),
+            ov: &ov,
+        };
+        BuiltIndex::from_live(&live, roots.clone())
+    } else {
+        eprintln!("[me] rebuild started ({})", reason);
+        BuiltIndex::build(&roots, &opts)
+    };
     let meta = built.meta;
     let path = index_path();
     if let Err(e) = built.save(&path) {

@@ -423,6 +423,74 @@ impl BuiltIndex {
         Self::from_crawl(roots.to_vec(), res)
     }
 
+    /// Rebuild the base index from the live in-memory view (`base + overlay`)
+    /// without touching the filesystem. Used for journal-rotation compaction:
+    /// skips the ~12.5s crawl / disk read scan, only does the layout + n-gram
+    /// build and writes a fresh index. Filesystem truth is still restored by
+    /// the full crawl path on dropped events or manual rebuild.
+    pub fn from_live(index: &LiveIndex<'_>, roots: Vec<String>) -> BuiltIndex {
+        let base = index.base;
+        let ov = index.ov;
+        let base_n = ov.base_n_entries as usize;
+        let total = base_n + ov.entries.len();
+        let mut old_to_new = vec![u32::MAX; total];
+        let mut raw: Vec<(u32, Entry)> = Vec::with_capacity(total);
+        let mut name_map = vec![u32::MAX; index.n_names()];
+        let mut names: Vec<std::sync::Arc<str>> = Vec::with_capacity(index.n_names());
+        let mut stats = crate::crawl::CrawlStats {
+            dirs: 0,
+            files: 0,
+            links: 0,
+            other: 0,
+            unreadable_dirs: base.meta.unreadable,
+            path_opens: 0,
+            nanos: 0,
+            threads: 1,
+        };
+        for old in 0..total as u32 {
+            let e = match index.entry(old) {
+                Some(e) => e,
+                None => continue,
+            };
+            let nid = e.name;
+            let new_nid = if name_map[nid as usize] == u32::MAX {
+                let id = names.len() as u32;
+                names.push(std::sync::Arc::from(index.name_str(nid)));
+                name_map[nid as usize] = id;
+                id
+            } else {
+                name_map[nid as usize]
+            };
+            old_to_new[old as usize] = raw.len() as u32;
+            let mut e2 = e;
+            e2.name = new_nid;
+            raw.push((old, e2));
+            match e.kind {
+                KIND_DIR => stats.dirs += 1,
+                KIND_FILE => stats.files += 1,
+                KIND_LINK => stats.links += 1,
+                _ => stats.other += 1,
+            }
+        }
+        let mut entries: Vec<Entry> = Vec::with_capacity(raw.len());
+        for (old, mut e) in raw {
+            if e.parent != NO_PARENT {
+                let p = old_to_new[e.parent as usize];
+                e.parent = if p == u32::MAX { NO_PARENT } else { p };
+            }
+            let _ = old;
+            entries.push(e);
+        }
+        Self::from_crawl(
+            roots,
+            CrawlResult {
+                entries,
+                names,
+                stats,
+            },
+        )
+    }
+
     pub fn from_crawl(roots: Vec<String>, res: CrawlResult) -> BuiltIndex {
         let timing = std::env::var_os("ME_TIMING").is_some();
         let t_start = std::time::Instant::now();
