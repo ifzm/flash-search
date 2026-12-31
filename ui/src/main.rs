@@ -4,7 +4,7 @@
 use cpui::{
     App, AppControl, Color, CursorIcon, IconName, Key, Options, Shortcut, Ui, Window,
 };
-use cpui_desktop::{Event as ScEvent, GlobalShortcuts, Tray, TrayEvent, TrayItem, TrayMenu};
+use cpui_desktop::{Acquired, Event as ScEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -21,7 +21,7 @@ const H_EXPANDED: f32 = 523.0;
 const H_EMPTY: f32 = 211.0;
 const ROW_H: f32 = 54.0;
 const LIST_H: f32 = 404.0;
-const LIMIT: usize = 200;
+const DEFAULT_LIMIT: usize = 200;
 
 fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("ME_DATA_DIR") {
@@ -150,6 +150,38 @@ fn copy_text(text: &str) {
     }
 }
 
+fn match_ranges(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    if terms.is_empty() || name.is_empty() { return Vec::new(); }
+    let low = name.to_ascii_lowercase();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for t in terms {
+        if t.is_empty() { continue; }
+        let mut from = 0usize;
+        while from < low.len() {
+            let Some(pos) = low[from..].find(t.as_str()) else { break; };
+            let a = from + pos; let b = a + t.len();
+            out.push((a, b)); from = b.max(a + 1);
+        }
+    }
+    out.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in out {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 { last.1 = last.1.max(b); continue; }
+        }
+        merged.push((a, b));
+    }
+    merged
+}
+fn query_terms(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split_whitespace() {
+        if tok.contains(':') { continue; }
+        let t = tok.trim_matches('"').trim_start_matches('!').trim_start_matches('^').trim_end_matches('$');
+        if !t.is_empty() { out.push(t.to_ascii_lowercase()); }
+    }
+    out
+}
 fn file_icon(name: &str) -> IconName {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
@@ -265,6 +297,12 @@ struct MeUi {
     logo: Option<cpui::Bitmap>,
     had_focus: bool,
     hide_after_open: bool,
+    blur_since: Option<Instant>,
+    terms: Vec<String>,
+    limit: usize,
+    shortcut_key: String,
+    settings_msg: String,
+    instance: Option<SingleInstance>,
     shortcut_label: String,
     query: String,
     searched: String,
@@ -294,6 +332,12 @@ impl MeUi {
             logo: cpui::Bitmap::from_png(include_bytes!("logo-128.png")).ok(),
             had_focus: false,
             hide_after_open: false,
+            blur_since: None,
+            terms: Vec::new(),
+            limit: DEFAULT_LIMIT,
+            shortcut_key: String::new(),
+            settings_msg: String::new(),
+            instance: None,
             shortcut_label: String::new(),
             query: String::new(),
             searched: String::new(),
@@ -408,7 +452,8 @@ impl MeUi {
             self.last_ms = None;
             return;
         }
-        let path = format!("/search?limit={}&q={}", LIMIT, pct_encode(q));
+        self.terms = query_terms(q);
+        let path = format!("/search?limit={}&q={}", self.limit, pct_encode(q));
         match http_get(&ep, &path) {
             Ok(body) => {
                 if let Some((hits, total, took)) = parse_hits(&body) {
@@ -430,6 +475,65 @@ impl MeUi {
         }
     }
 
+    fn save_config(&self) {
+        let v = serde_json::json!({"shortcut": self.shortcut_key, "limit": self.limit});
+        let _ = std::fs::write(data_dir().join("ui-config.json"), serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+    fn change_shortcut(&mut self, key: &str) {
+        let old_sc = Shortcut::parse(&self.shortcut_key).or_else(|| Shortcut::parse("ctrl-alt-space"));
+        let Some(new_sc) = Shortcut::parse(key) else { self.settings_msg = format!("无效快捷键：{key}"); return; };
+        if let Some(o) = old_sc { self.shortcuts.unregister(o); }
+        match self.shortcuts.register(new_sc, "呼出 mac-everything 搜索") {
+            Ok(()) => {
+                self.shortcut_key = key.to_string();
+                self.shortcut_label = shortcut_label(key);
+                self.settings_msg = format!("已切换到 {}", self.shortcut_label);
+                self.save_config();
+            }
+            Err(e) => {
+                if let Some(o) = old_sc { let _ = self.shortcuts.register(o, "呼出 mac-everything 搜索"); }
+                self.settings_msg = format!("{key} 注册失败（可能被占用）：{e}");
+            }
+        }
+    }
+    fn settings_ui(&mut self, ui: &mut Ui<'_>) {
+        let p = Palette::for_ui(ui);
+        let cur_key = self.shortcut_key.clone();
+        let cur_limit = self.limit;
+        let msg = self.settings_msg.clone();
+        let mut new_key: Option<&'static str> = None;
+        let mut new_limit: Option<usize> = None;
+        let mut close = false;
+        ui.column().w_fill().h_fill().bg(p.panel).p(22.0).gap(14.0).children(|ui| {
+            ui.text("设置").text_color(p.text).text_size(17.0).font_semibold();
+            ui.text("全局快捷键").text_color(p.muted).text_size(12.0);
+            ui.row().gap(8.0).children(|ui| {
+                for (key, label) in [("ctrl-alt-space", "⌃⌥ Space"), ("alt-shift-space", "⌥⇧ Space"), ("cmd-shift-space", "⌘⇧ Space")] {
+                    let btn = ui.button(label);
+                    let btn = if cur_key == key { btn.primary() } else { btn.outline() };
+                    if btn.clicked() { new_key = Some(key); }
+                }
+            });
+            ui.text("搜索结果上限").text_color(p.muted).text_size(12.0);
+            ui.row().gap(8.0).children(|ui| {
+                for n in [100usize, 200, 500] {
+                    let btn = ui.button(format!("{n} 条"));
+                    let btn = if cur_limit == n { btn.primary() } else { btn.outline() };
+                    if btn.clicked() { new_limit = Some(n); }
+                }
+            });
+            if !msg.is_empty() { ui.text(msg).text_color(p.accent).text_size(12.0).truncate(); }
+            ui.spacer();
+            ui.text("修改立即生效并写入 ui-config.json；失焦或点击条目后自动隐藏面板。")
+                .text_color(p.faint).text_size(11.0).truncate();
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button("完成").primary().clicked() { close = true; }
+            });
+        });
+        if let Some(k) = new_key { self.change_shortcut(k); }
+        if let Some(n) = new_limit { self.limit = n; self.settings_msg = format!("结果上限已设为 {n} 条"); self.save_config(); }
+        if close { ui.close_window(); }
+    }
     fn do_open(&mut self, idx: usize, reveal: bool) {
         if let Some(h) = self.results.get(idx) {
             open_path(&h.path, reveal);
@@ -440,6 +544,7 @@ impl MeUi {
     fn clear_state(&mut self) {
         self.query.clear();
         self.searched.clear();
+        self.terms.clear();
         self.results.clear();
         self.total = 0;
         self.selected = 0;
@@ -506,6 +611,14 @@ fn tray_icon() -> cpui::Bitmap {
 impl App for MeUi {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.shortcuts.wake_with(app.waker());
+        if let Some(inst) = self.instance.as_ref() {
+            inst.wake_with(app.waker());
+            for act in inst.activations() {
+                app.show_window(Window::MAIN);
+                app.focus_window_with_token(Window::MAIN, act.activation_token());
+                self.focus_input = true;
+            }
+        }
         if !self.tray_tried {
             self.tray_tried = true;
             match Tray::new("com.maceverything.ui", &tray_icon()) {
@@ -515,6 +628,7 @@ impl App for MeUi {
                     tray.set_menu(
                         &TrayMenu::new()
                             .item(TrayItem::new("open", "打开搜索"))
+                            .item(TrayItem::new("settings", "设置…"))
                             .item(TrayItem::new("rebuild", "重建索引"))
                             .separator()
                             .item(TrayItem::new("quit", "退出界面")),
@@ -546,6 +660,16 @@ impl App for MeUi {
                     app.focus_window(Window::MAIN);
                     self.focus_input = true;
                 }
+                TrayEvent::Menu(id) if id == "settings" => {
+                    app.open_window(
+                        Window::named("settings"),
+                        Options::new("mac-everything 设置")
+                            .app_id("com.maceverything.ui")
+                            .size(460.0, 320.0)
+                            .resizable(false)
+                            .centered(),
+                    );
+                }
                 TrayEvent::Menu(id) if id == "rebuild" => {
                     if let Some(ep) = read_endpoint() {
                         let _ = http_get(&ep, "/rebuild");
@@ -558,10 +682,21 @@ impl App for MeUi {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == Window::named("settings") {
+            self.settings_ui(ui);
+            return;
+        }
         // The focused text input would otherwise consume Up/Down/Enter; take
         // them first for list navigation and item activation.
         let mut pending_enter = false;
+        let mut pending_reveal = false;
         if !self.results.is_empty() {
+            if let Some(sc) = Shortcut::parse("cmd-enter") {
+                if ui.shortcut_pressed(sc) {
+                    pending_enter = true;
+                    pending_reveal = true;
+                }
+            }
             if ui.take_key(Key::Down) && self.selected + 1 < self.results.len() {
                 self.selected += 1;
                 self.scroll_to = Some(self.selected);
@@ -591,13 +726,28 @@ impl App for MeUi {
             ui.waker().wake();
         }
         let focused = ui.window_focused();
-        if self.had_focus && !focused {
-            self.clear_state();
-            self.hide_after_open = false;
-            ui.hide_window();
-            self.had_focus = false;
-        } else {
-            self.had_focus = focused;
+        if focused {
+            self.blur_since = None;
+            self.had_focus = true;
+        } else if self.had_focus {
+            match self.blur_since {
+                None => {
+                    self.blur_since = Some(Instant::now());
+                    let w = ui.waker();
+                    let _ = std::thread::Builder::new().name("me-blur-wake".into()).spawn(move || {
+                        std::thread::sleep(Duration::from_millis(180));
+                        w.wake();
+                    });
+                }
+                Some(t) if t.elapsed() >= Duration::from_millis(180) => {
+                    self.blur_since = None;
+                    self.clear_state();
+                    self.hide_after_open = false;
+                    ui.hide_window();
+                    self.had_focus = false;
+                }
+                _ => {}
+            }
         }
         if self.last_poll.elapsed() >= Duration::from_millis(1000) {
             self.poll_stats();
@@ -693,6 +843,7 @@ impl App for MeUi {
                     } else {
                         let selected = self.selected.min(self.results.len() - 1);
                         let results = &self.results;
+                        let terms: &[String] = &self.terms;
                         let mut clicked: Option<usize> = None;
                         let mut hovered: Option<usize> = None;
                         let mut menu_action: Option<(usize, u8)> = None;
@@ -740,11 +891,29 @@ impl App for MeUi {
                                             .w_fill()
                                             .gap(1.0)
                                             .children(|ui| {
-                                                ui.text(&it.name)
-                                                    .text_color(p.text)
-                                                    .text_size(14.0)
-                                                    .font_semibold()
-                                                    .truncate();
+                                                let ranges = match_ranges(&it.name, terms);
+                                                if ranges.is_empty() {
+                                                    ui.text(&it.name)
+                                                        .text_color(p.text)
+                                                        .text_size(14.0)
+                                                        .font_semibold()
+                                                        .truncate();
+                                                } else {
+                                                    let name = it.name.as_str();
+                                                    ui.rich_text::<()>(|t| {
+                                                        let mut pos = 0usize;
+                                                        for (a, b) in ranges {
+                                                            if a > pos {
+                                                                t.text(&name[pos..a]).font_bold().text_color(p.text);
+                                                            }
+                                                            t.text(&name[a..b]).font_bold().text_color(p.accent).bg(p.accent_soft);
+                                                            pos = b;
+                                                        }
+                                                        if pos < name.len() {
+                                                            t.text(&name[pos..]).font_bold().text_color(p.text);
+                                                        }
+                                                    });
+                                                }
                                                 let dir = it
                                                     .path
                                                     .rsplit_once('/')
@@ -885,6 +1054,13 @@ impl App for MeUi {
                                         .text_color(p.accent)
                                         .text_size(11.0)
                                         .mono();
+                                    if self.lat.len() >= 2 {
+                                        let chars: Vec<char> = "▁▂▃▄▅▆▇█".chars().collect();
+                                        let tail: Vec<f64> = self.lat.iter().rev().take(12).rev().copied().collect();
+                                        let mx = tail.iter().cloned().fold(0.25_f64, f64::max);
+                                        let sp: String = tail.iter().map(|v| chars[(((v / mx) * 7.0).round() as usize).min(7)]).collect();
+                                        ui.text(sp).text_color(p.accent).text_size(10.0);
+                                    }
                                 });
                             }
                             if st.rebuilding {
@@ -924,7 +1100,7 @@ impl App for MeUi {
             self.had_focus = false;
         }
         if pending_enter && !self.results.is_empty() {
-            self.do_open(self.selected, false);
+            self.do_open(self.selected, pending_reveal);
         }
         self.run_menu_action();
     }
@@ -941,14 +1117,27 @@ fn shortcut_label(text: &str) -> String {
 }
 
 fn main() -> Result<(), cpui::Error> {
+    let instance = match SingleInstance::acquire("com.maceverything.ui") {
+        Ok(Acquired::Held(i)) => Some(i),
+        Ok(Acquired::Forwarded) => return Ok(()),
+        Err(e) => {
+            eprintln!("[me-ui] single instance unavailable: {e}");
+            None
+        }
+    };
     let shortcuts = GlobalShortcuts::new("com.maceverything.ui")
         .expect("global shortcuts (must be created on the main thread)");
-    // Configurable via <data dir>/ui-config.json: {"shortcut": "ctrl-alt-space"}
+    // Configurable via <data dir>/ui-config.json: {"shortcut": "...", "limit": 200}
     let cfg_path = data_dir().join("ui-config.json");
-    let preferred = std::fs::read_to_string(&cfg_path)
+    let cfg = std::fs::read_to_string(&cfg_path)
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("shortcut").and_then(|x| x.as_str()).map(|s| s.to_string()));
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let preferred = cfg.as_ref().and_then(|v| v.get("shortcut").and_then(|x| x.as_str()).map(|s| s.to_string()));
+    let limit = cfg
+        .as_ref()
+        .and_then(|v| v.get("limit").and_then(|x| x.as_u64()))
+        .map(|n| (n as usize).clamp(50, 1000))
+        .unwrap_or(DEFAULT_LIMIT);
     let mut candidates: Vec<String> = Vec::new();
     if let Some(p) = preferred {
         candidates.push(p);
@@ -988,6 +1177,9 @@ fn main() -> Result<(), cpui::Error> {
         .focused(true)
         .visible(true);
     let mut app = MeUi::new(shortcuts);
-    app.shortcut_label = label;
+    app.shortcut_key = registered.unwrap_or_else(|| "ctrl-alt-space".into());
+    app.shortcut_label = if label.is_empty() { shortcut_label(&app.shortcut_key) } else { label };
+    app.limit = limit;
+    app.instance = instance;
     cpui::run(options, app)
 }
