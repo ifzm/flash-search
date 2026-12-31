@@ -2,7 +2,7 @@
 //! Talks to the existing `me serve` daemon over the loopback HTTP API.
 
 use cpui::{
-    App, AppControl, Color, CursorIcon, IconName, Key, Options, Shortcut, Ui, Window,
+    App, AppControl, Color, CursorIcon, IconName, Key, KeyCode, Options, Shortcut, Ui, Window,
 };
 use cpui_desktop::{Acquired, Event as ScEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use serde_json::Value;
@@ -377,6 +377,7 @@ struct MeUi {
     placeholder: String,
     settings_msg: String,
     settings_section: usize,
+    recording_shortcut: bool,
     settings_orig: Option<SettingsSnapshot>,
     instance: Option<SingleInstance>,
     shortcut_label: String,
@@ -428,6 +429,7 @@ impl MeUi {
             placeholder: DEFAULT_PLACEHOLDER.to_string(),
             settings_msg: String::new(),
             settings_section: 0,
+            recording_shortcut: false,
             settings_orig: None,
             instance: None,
             shortcut_label: String::new(),
@@ -606,6 +608,7 @@ impl MeUi {
         }
     }
     fn settings_ui(&mut self, ui: &mut Ui<'_>) {
+        let pressed: Vec<Shortcut> = ui.input().shortcuts.clone();
         if self.last_poll.elapsed() >= Duration::from_millis(1000) {
             self.poll_stats();
         }
@@ -622,11 +625,12 @@ impl MeUi {
         }
         let p = Palette::for_ui(ui);
         let mut section = self.settings_section;
+        let mut new_key: Option<String> = None;
         let cur_key = self.shortcut_key.clone();
         let cur_limit = self.limit;
         let mut placeholder_text = self.placeholder.clone();
         let msg = self.settings_msg.clone();
-        let mut new_key: Option<&'static str> = None;
+        let mut recording = self.recording_shortcut;
         let mut new_limit: Option<usize> = None;
         let mut show_index = self.show_index;
         let mut show_disk = self.show_disk;
@@ -720,9 +724,38 @@ impl MeUi {
                                                         .text_size(12.5);
                                                 });
                                             if opt.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-                                            if opt.clicked() { new_key = Some(key); }
+                                            if opt.clicked() { new_key = Some(key.to_string()); recording = false; }
                                         }
                                     });
+                                    ui.text("自定义").text_color(p.muted).text_size(12.0);
+                                    let cur_label = shortcut_label(&self.shortcut_key);
+                                    let (_, rec) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(32.0)
+                                        .px(10.0)
+                                        .gap(8.0)
+                                        .items_center()
+                                        .rounded(7.0)
+                                        .bg(if recording { p.accent_soft } else { p.panel })
+                                        .border(1.0, if recording { p.row_sel_border } else { p.border })
+                                        .hover(|s| s.bg(if recording { p.accent_soft } else { p.row_hover }))
+                                        .children_with_response(|ui| {
+                                            ui.icon(IconName::Keyboard)
+                                                .size(14.0)
+                                                .text_color(if recording { p.accent } else { p.muted });
+                                            ui.text(if recording { "请按下新的快捷键组合…" } else { "录制快捷键" })
+                                                .text_color(if recording { p.accent } else { p.text })
+                                                .text_size(12.5);
+                                            ui.spacer();
+                                            if recording {
+                                                ui.text("Esc 取消").text_color(p.muted).text_size(11.0).truncate();
+                                            } else {
+                                                ui.text(cur_label).text_color(p.muted).text_size(11.5).mono().truncate();
+                                            }
+                                        });
+                                    if rec.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                                    if rec.clicked() { recording = !recording; }
                                 }
                                 1 => {
                                     ui.text("每次返回的最大条目数").text_color(p.muted).text_size(12.0);
@@ -869,6 +902,30 @@ impl MeUi {
                         });
                 });
         });
+        if recording && new_key.is_none() {
+            let mut captured: Option<String> = None;
+            let mut abort = false;
+            for sc in &pressed {
+                let mods = sc.mods;
+                if matches!(sc.key, KeyCode::Named(Key::Escape)) && !mods.cmd && !mods.ctrl && !mods.alt && !mods.shift {
+                    abort = true;
+                    break;
+                }
+                let is_f = matches!(sc.key, KeyCode::Named(k) if key_name(k).map(|n| n.len() > 1 && n.starts_with('f')).unwrap_or(false));
+                if mods.cmd || mods.ctrl || mods.alt || is_f {
+                    if let Some(txt) = encode_shortcut(sc) {
+                        captured = Some(txt);
+                    }
+                }
+            }
+            if abort {
+                recording = false;
+            } else if let Some(txt) = captured {
+                new_key = Some(txt);
+                recording = false;
+            }
+        }
+        self.recording_shortcut = recording;
         if section != self.settings_section { self.settings_section = section; }
         if cancel {
             if let Some(orig) = self.settings_orig.take() {
@@ -894,10 +951,11 @@ impl MeUi {
                 self.settings_msg.clear();
                 self.save_config();
             }
+            self.recording_shortcut = false;
             ui.close_window();
             return;
         }
-        if let Some(k) = new_key { self.change_shortcut(k); }
+        if let Some(k) = new_key { self.change_shortcut(&k); }
         if let Some(n) = new_limit { self.limit = n; self.settings_msg = format!("结果上限已设为 {n} 条"); self.save_config(); }
         if placeholder_text != self.placeholder {
             self.placeholder = placeholder_text;
@@ -914,6 +972,7 @@ impl MeUi {
             self.save_config();
         }
         if close {
+            self.recording_shortcut = false;
             self.settings_orig = None;
             ui.close_window();
         }
@@ -1559,13 +1618,48 @@ impl App for MeUi {
     }
 }
 
+fn key_name(k: Key) -> Option<&'static str> {
+    Some(match k {
+        Key::Space => "space", Key::Escape => "escape", Key::Enter => "enter", Key::Tab => "tab",
+        Key::Backspace => "backspace", Key::Delete => "delete", Key::Insert => "insert",
+        Key::Left => "left", Key::Right => "right", Key::Up => "up", Key::Down => "down",
+        Key::Home => "home", Key::End => "end", Key::PageUp => "pageup", Key::PageDown => "pagedown",
+        Key::F1 => "f1", Key::F2 => "f2", Key::F3 => "f3", Key::F4 => "f4", Key::F5 => "f5", Key::F6 => "f6",
+        Key::F7 => "f7", Key::F8 => "f8", Key::F9 => "f9", Key::F10 => "f10", Key::F11 => "f11", Key::F12 => "f12",
+        _ => return None,
+    })
+}
+
+fn encode_shortcut(sc: &Shortcut) -> Option<String> {
+    let key = match sc.key {
+        KeyCode::Char(c) => {
+            let c = c.to_ascii_lowercase();
+            if c == '-' || !(c.is_ascii_alphanumeric() || "-=[]\\;',./`".contains(c)) {
+                return None;
+            }
+            c.to_string()
+        }
+        KeyCode::Named(k) => key_name(k)?.to_string(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if sc.mods.cmd { parts.push("cmd".into()); }
+    if sc.mods.ctrl { parts.push("ctrl".into()); }
+    if sc.mods.alt { parts.push("alt".into()); }
+    if sc.mods.shift { parts.push("shift".into()); }
+    if parts.is_empty() && !key.starts_with('f') {
+        return None;
+    }
+    parts.push(key);
+    Some(parts.join("-"))
+}
+
 fn shortcut_label(text: &str) -> String {
     match text {
         "ctrl-alt-space" => "⌃⌥ Space".into(),
         "alt-shift-space" => "⌥⇧ Space".into(),
         "cmd-shift-space" => "⌘⇧ Space".into(),
         "alt-space" => "⌥ Space".into(),
-        other => other.into(),
+        other => Shortcut::parse(other).map(|s| s.to_string()).unwrap_or_else(|| other.into()),
     }
 }
 
