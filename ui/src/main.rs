@@ -210,8 +210,6 @@ struct Stats {
     entries: u64,
     disk_mb: f64,
     mem_mb: f64,
-    p50_ms: f64,
-    p95_ms: f64,
     rebuilding: bool,
     daemon_ok: bool,
     err: String,
@@ -223,8 +221,6 @@ impl Default for Stats {
             entries: 0,
             disk_mb: 0.0,
             mem_mb: 0.0,
-            p50_ms: 0.0,
-            p95_ms: 0.0,
             rebuilding: false,
             daemon_ok: false,
             err: String::new(),
@@ -298,8 +294,6 @@ impl MeUi {
             entries: hv.get("entries").and_then(|x| x.as_u64()).unwrap_or(0),
             disk_mb: disk,
             mem_mb: sv.get("footprint_mb").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            p50_ms: sv.get("p50_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            p95_ms: sv.get("p95_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
             rebuilding: hv.get("rebuilding").and_then(|x| x.as_bool()).unwrap_or(false),
             daemon_ok: true,
             err: String::new(),
@@ -387,15 +381,6 @@ impl MeUi {
 fn tray_icon() -> cpui::Bitmap {
     // 32x32 template icon: lens ring + handle + bolt, black + alpha only.
     let mut px = vec![0u8; 32 * 32 * 4];
-    let mut put = |x: i32, y: i32, a: u8| {
-        if (0..32).contains(&x) && (0..32).contains(&y) {
-            let i = ((y * 32 + x) * 4) as usize;
-            px[i] = 0;
-            px[i + 1] = 0;
-            px[i + 2] = 0;
-            px[i + 3] = a;
-        }
-    };
     for y in 0..32 {
         for x in 0..32 {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -603,7 +588,8 @@ impl App for MeUi {
                                                 ui.text(&it.name)
                                                     .text_color(p.text)
                                                     .text_size(14.0)
-                                                    .font_semibold();
+                                                    .font_semibold()
+                                                    .truncate();
                                                 let dir = it
                                                     .path
                                                     .rsplit_once('/')
@@ -628,7 +614,8 @@ impl App for MeUi {
                                                 ui.text(meta)
                                                     .text_color(p.muted)
                                                     .text_size(11.0)
-                                                    .mono();
+                                                    .mono()
+                                                    .truncate();
                                             });
                                     });
                                 if row.hovered() {
@@ -686,68 +673,72 @@ impl App for MeUi {
                     .w_fill()
                     .h(33.0)
                     .px(12.0)
-                    .gap(10.0)
+                    .gap(9.0)
                     .items_center()
                     .children(|ui| {
-                        if expanded && self.total > 0 {
-                            ui.row()
-                                .px(6.0)
-                                .py(1.0)
-                                .rounded(5.0)
-                                .bg(p.accent_soft)
-                                .children(|ui| {
-                                    ui.text(format_args!("匹配 {} 条", fmt_int(self.total)))
-                                        .text_color(p.accent)
-                                        .text_size(11.0)
-                                        .font_semibold();
-                                });
-                        }
+                        let stat = |ui: &mut Ui<'_>, txt: String| {
+                            ui.text(txt)
+                                .text_color(p.muted)
+                                .text_size(11.0)
+                                .truncate();
+                        };
                         if !st.daemon_ok {
                             ui.text(format_args!(
                                 "daemon 不可用：{} · 请确认 me serve 已启动",
                                 st.err
                             ))
                             .text_color(p.danger)
-                            .text_size(11.0);
+                            .text_size(11.0)
+                            .truncate();
                         } else {
-                            let item = |ui: &mut Ui<'_>, k: &str, v: String| {
-                                ui.row().gap(4.0).items_center().children(|ui| {
-                                    ui.text(k).text_color(p.faint).text_size(11.0);
-                                    ui.text(v).text_color(p.text).text_size(11.0).mono();
-                                });
-                            };
-                            item(ui, "索引", format!("{} 条", fmt_int(st.entries)));
-                            item(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
-                            item(ui, "内存", format!("{:.1} MB", st.mem_mb));
-                            ui.row().gap(4.0).items_center().children(|ui| {
-                                ui.text("耗时").text_color(p.faint).text_size(11.0);
-                                match self.last_ms {
-                                    Some(ms) => ui
-                                        .text(format_args!("{:.2} ms", ms))
+                            if expanded && self.total > 0 {
+                                ui.row()
+                                    .px(6.0)
+                                    .py(1.0)
+                                    .rounded(5.0)
+                                    .bg(p.accent_soft)
+                                    .children(|ui| {
+                                        ui.text(format_args!("匹配 {} 条", fmt_int(self.total)))
+                                            .text_color(p.accent)
+                                            .text_size(11.0)
+                                            .font_semibold()
+                                            .truncate();
+                                    });
+                            }
+                            stat(ui, format!("索引 {} 条", fmt_int(st.entries)));
+                            stat(ui, format!("磁盘 {:.1} MB", st.disk_mb));
+                            stat(ui, format!("内存 {:.1} MB", st.mem_mb));
+                            match self.last_ms {
+                                Some(ms) => {
+                                    ui.text(format!("耗时 {:.2} ms", ms))
                                         .text_color(p.accent)
                                         .text_size(11.0)
-                                        .mono(),
-                                    None => ui.text("—").text_color(p.muted).text_size(11.0),
-                                };
-                                ui.text(format_args!(
-                                    "p50 {:.2} · p95 {:.2}",
-                                    self.lat_pct(0.5),
-                                    self.lat_pct(0.95)
-                                ))
-                                .text_color(p.muted)
-                                .text_size(11.0)
-                                .mono();
-                            });
+                                        .mono()
+                                        .truncate();
+                                }
+                                None => {
+                                    ui.text("耗时 —")
+                                        .text_color(p.muted)
+                                        .text_size(11.0)
+                                        .truncate();
+                                }
+                            };
+                            ui.text(format!(
+                                "p50 {:.2} · p95 {:.2}",
+                                self.lat_pct(0.5),
+                                self.lat_pct(0.95)
+                            ))
+                            .text_color(p.muted)
+                            .text_size(11.0)
+                            .mono()
+                            .truncate();
                             if st.rebuilding {
                                 ui.text("后台重建中…")
                                     .text_color(p.accent)
-                                    .text_size(11.0);
+                                    .text_size(11.0)
+                                    .truncate();
                             }
                         }
-                        ui.spacer();
-                        ui.text("↑↓ 选择 · ↵ 打开 · esc 收起")
-                            .text_color(p.faint)
-                            .text_size(10.5);
                     });
             });
 
