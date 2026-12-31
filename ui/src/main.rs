@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const WIN_W: f32 = 780.0;
+/// Transparent margin around the panel so its outer shadow can render.
+const SHADOW_M: f32 = 32.0;
 const H_COMPACT: f32 = 95.0;
 const H_EXPANDED: f32 = 515.0;
 const ROW_H: f32 = 54.0;
@@ -167,6 +169,7 @@ fn file_icon(name: &str) -> IconName {
 
 #[derive(Clone, Copy)]
 struct Palette {
+    app_dark: bool,
     panel: Color,
     border: Color,
     text: Color,
@@ -188,6 +191,7 @@ impl Palette {
     fn for_ui(ui: &Ui<'_>) -> Palette {
         if ui.theme().is_dark() {
             Palette {
+                app_dark: true,
                 panel: Color::hex(0x15181f),
                 border: Color::hex(0x2c303a),
                 text: Color::hex(0xf5f6f8),
@@ -206,6 +210,7 @@ impl Palette {
             }
         } else {
             Palette {
+                app_dark: false,
                 panel: Color::hex(0xfbfbfd),
                 border: Color::hex(0xd9dde5),
                 text: Color::hex(0x1b1c1f),
@@ -467,8 +472,8 @@ impl App for MeUi {
             self.positioned = true;
             if let Some(m) = ui.window_monitor() {
                 let wa = m.work_area;
-                let x = wa.x + (wa.w - WIN_W) / 2.0;
-                let y = wa.y + (wa.h * 0.14).max(56.0);
+                let x = wa.x + (wa.w - (WIN_W + 2.0 * SHADOW_M)) / 2.0;
+                let y = wa.y + (wa.h * 0.14).max(56.0) - SHADOW_M;
                 ui.set_window_position(x, y);
             }
         }
@@ -495,16 +500,19 @@ impl App for MeUi {
         let expanded = !self.query.trim().is_empty();
         let want_h = if expanded { H_EXPANDED } else { H_COMPACT };
         if (want_h - self.win_h).abs() > 0.5 {
-            ui.set_window_size(WIN_W, want_h);
+            ui.set_window_size(WIN_W + 2.0 * SHADOW_M, want_h + 2.0 * SHADOW_M);
             self.win_h = want_h;
         }
 
+        let shadow_col = Color::hex(0x000000).alpha(if p.app_dark { 0.55 } else { 0.22 });
+        ui.column().w_fill().h_fill().p(SHADOW_M).children(|ui| {
         ui.column()
             .w_fill()
             .h_fill()
             .bg(p.panel)
             .rounded(16.0)
             .border(1.0, p.border)
+            .shadow(24.0, 8.0, shadow_col)
             .children(|ui| {
                 // ---------- search row ----------
                 ui.row()
@@ -758,6 +766,7 @@ impl App for MeUi {
                         }
                     });
             });
+        });
 
         if self.focus_input {
             self.focus_input = false;
@@ -830,7 +839,7 @@ fn main() -> Result<(), cpui::Error> {
     let label = registered.as_deref().map(shortcut_label).unwrap_or_default();
     let options = Options::new("mac-everything")
         .app_id("com.maceverything.ui")
-        .size(WIN_W, H_COMPACT)
+        .size(WIN_W + 2.0 * SHADOW_M, H_COMPACT + 2.0 * SHADOW_M)
         .resizable(false)
         .decorations(false)
         .transparent(true)
