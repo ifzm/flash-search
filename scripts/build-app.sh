@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build mac-everything.app (LSUIElement menu-bar app, no Dock icon) into dist/.
+# Build Flash Search.app (LSUIElement menu-bar app, no Dock icon) into dist/.
 set -eu
 export PATH="$HOME/.cargo/bin:$PATH"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,8 +11,8 @@ echo "==> building UI (rust / CPUI)"
 (cd ui && cargo build --release)
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp ui/target/release/me-ui "$APP/Contents/MacOS/me-ui"
-cp target/release/me "$APP/Contents/MacOS/me"
+cp ui/target/release/flashsearch-ui "$APP/Contents/MacOS/flashsearch-ui"
+cp target/release/flashsearch "$APP/Contents/MacOS/flashsearch"
 cp ui/assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,7 +24,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>com.flashsearch.app</string>
     <key>CFBundleVersion</key><string>0.1.0</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleExecutable</key><string>me-ui</string>
+    <key>CFBundleExecutable</key><string>flashsearch-ui</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

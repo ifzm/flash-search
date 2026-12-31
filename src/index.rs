@@ -1,4 +1,4 @@
-//! Index storage (format `MEIDX5`): a single flat file organized as a table of
+//! Index storage (format `FSIDX13`): a single flat file organized as a table of
 //! byte sections, memory-mapped read-only.
 //!
 //! ```text
@@ -121,7 +121,7 @@ const G_COUNT: u32 = G_LONG_SEC_BASE + 2 * crate::ngram::LONG_LENS as u32;
 const GRAM_BASE: u32 = 128; // name n-grams group: 128..
 const PY_GRAM_BASE: u32 = 256; // pinyin n-grams group: 256..
 
-const MAGIC: &[u8; 8] = b"MEIDX13\0";
+const MAGIC: &[u8; 8] = b"FSIDX13\0";
 const VERSION: u32 = 13;
 const TABLE_HEADER: usize = 128;
 const SECTION_REC: usize = 24;
@@ -492,7 +492,7 @@ impl BuiltIndex {
     }
 
     pub fn from_crawl(roots: Vec<String>, res: CrawlResult) -> BuiltIndex {
-        let timing = std::env::var_os("ME_TIMING").is_some();
+        let timing = std::env::var_os("FS_TIMING").is_some();
         let t_start = std::time::Instant::now();
         let mut t_last = t_start;
         // crawl() has just returned; its worker buffers are gone by now.

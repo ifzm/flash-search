@@ -233,7 +233,7 @@ fn open_at(dirfd: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
 }
 
 pub fn default_threads() -> u32 {
-    if let Ok(v) = std::env::var("ME_THREADS") {
+    if let Ok(v) = std::env::var("FS_THREADS") {
         if let Ok(n) = v.parse::<u32>() {
             if n > 0 {
                 return n.min(MAX_WORKERS);

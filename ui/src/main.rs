@@ -60,7 +60,7 @@ const DEFAULT_LIMIT: usize = 200;
 const DEFAULT_PLACEHOLDER: &str = "搜索文件名…  试试 in:Downloads · type:dir · ext:pdf · ^config";
 
 fn data_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("ME_DATA_DIR") {
+    if let Ok(d) = std::env::var("FS_DATA_DIR") {
         return PathBuf::from(d);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
@@ -372,7 +372,7 @@ struct SettingsSnapshot {
     show_dock: bool,
 }
 
-struct MeUi {
+struct FlashUi {
     shortcuts: GlobalShortcuts,
     tray: Option<Tray>,
     tray_tried: bool,
@@ -420,11 +420,11 @@ struct MeUi {
     resp_tx: Option<std::sync::mpsc::Sender<SearchResp>>,
 }
 
-impl MeUi {
-    fn new(shortcuts: GlobalShortcuts) -> MeUi {
+impl FlashUi {
+    fn new(shortcuts: GlobalShortcuts) -> FlashUi {
         let (req_tx, req_rx) = std::sync::mpsc::channel();
         let (resp_tx, resp_rx) = std::sync::mpsc::channel();
-        MeUi {
+        FlashUi {
             shortcuts,
             tray: None,
             tray_tried: false,
@@ -484,25 +484,20 @@ impl MeUi {
         // so renamed apps never spawn an older standalone binary.
         if let Some(e) = &exe {
             if let Some(dir) = e.parent() {
-                cands.push(dir.join("me"));
-                cands.push(dir.join("../Resources/me"));
+                cands.push(dir.join("flashsearch"));
+                cands.push(dir.join("../Resources/flashsearch"));
             }
         }
-        if let Ok(b) = std::env::var("ME_BIN") {
+        if let Ok(b) = std::env::var("FS_BIN") {
             cands.push(PathBuf::from(b));
         }
         if let Ok(home) = std::env::var("HOME") {
-            cands.push(PathBuf::from(home).join(".local/bin/me"));
+            cands.push(PathBuf::from(home).join(".local/bin/flashsearch"));
         }
         if let Some(e) = exe.as_ref() {
-            // Bundle: Contents/MacOS/me-ui + Contents/MacOS/me
-            if let Some(dir) = e.parent() {
-                cands.push(dir.join("me"));
-                cands.push(dir.join("../Resources/me"));
-            }
-            // ui/target/release/me-ui -> <repo>/target/release/me
+            // dev build: ui/target/release/flashsearch-ui -> <repo>/target/release/flashsearch
             if let Some(repo) = e.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                cands.push(repo.join("target/release/me"));
+                cands.push(repo.join("target/release/flashsearch"));
             }
         }
         for c in cands {
@@ -516,7 +511,7 @@ impl MeUi {
                     .is_ok();
                 self.spawn_found = ok;
                 if !ok {
-                    eprintln!("[me-ui] 无法启动 daemon: {}", c.display());
+                    eprintln!("[flashsearch-ui] 无法启动 daemon: {}", c.display());
                 }
                 return;
             }
@@ -613,7 +608,7 @@ impl MeUi {
         let old_sc = Shortcut::parse(&self.shortcut_key).or_else(|| Shortcut::parse("ctrl-alt-space"));
         let Some(new_sc) = Shortcut::parse(key) else { self.settings_msg = format!("无效快捷键：{key}"); return; };
         if let Some(o) = old_sc { self.shortcuts.unregister(o); }
-        match self.shortcuts.register(new_sc, "呼出 mac-everything 搜索") {
+        match self.shortcuts.register(new_sc, "呼出 Flash Search") {
             Ok(()) => {
                 self.shortcut_key = key.to_string();
                 self.shortcut_label = shortcut_label(key);
@@ -621,7 +616,7 @@ impl MeUi {
                 self.save_config();
             }
             Err(e) => {
-                if let Some(o) = old_sc { let _ = self.shortcuts.register(o, "呼出 mac-everything 搜索"); }
+                if let Some(o) = old_sc { let _ = self.shortcuts.register(o, "呼出 Flash Search"); }
                 self.settings_msg = format!("{key} 注册失败（可能被占用）：{e}");
             }
         }
@@ -955,7 +950,7 @@ impl MeUi {
                     self.shortcut_key = orig.shortcut_key.clone();
                     self.shortcut_label = shortcut_label(&self.shortcut_key);
                     if let Some(sc) = Shortcut::parse(&self.shortcut_key) {
-                        let _ = self.shortcuts.register(sc, "呼出 mac-everything 搜索");
+                        let _ = self.shortcuts.register(sc, "呼出 Flash Search");
                     }
                 }
                 self.limit = orig.limit;
@@ -1043,7 +1038,7 @@ fn restart_app() {
         Ok(e) => e,
         Err(_) => return,
     };
-    // If we live in a .app bundle (Contents/MacOS/me-ui), reopen the bundle so
+    // If we live in a .app bundle (Contents/MacOS/flashsearch-ui), reopen the bundle so
     // LaunchServices restores the LSUIElement app identity.
     let bundle = exe
         .parent()
@@ -1071,7 +1066,7 @@ fn tray_icon() -> cpui::Bitmap {
         .unwrap_or_else(|_| cpui::Bitmap::from_rgba(1, 1, vec![0, 0, 0, 0]).expect("bitmap"))
 }
 
-impl App for MeUi {
+impl App for FlashUi {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.shortcuts.wake_with(app.waker());
         if self.dock_applied != Some(self.show_dock) {
@@ -1108,7 +1103,7 @@ impl App for MeUi {
                     );
                     self.tray = Some(tray);
                 }
-                Err(e) => eprintln!("[me-ui] tray unavailable: {e}"),
+                Err(e) => eprintln!("[flashsearch-ui] tray unavailable: {e}"),
             }
         }
         let evs: Vec<ScEvent> = self.shortcuts.events().collect();
@@ -1168,7 +1163,7 @@ impl App for MeUi {
         }
         if let (Some(req_rx), Some(resp_tx)) = (self.req_rx.take(), self.resp_tx.take()) {
             let w = ui.waker();
-            let _ = std::thread::Builder::new().name("me-search".into()).spawn(move || {
+            let _ = std::thread::Builder::new().name("fs-search".into()).spawn(move || {
                 while let Ok(mut latest) = req_rx.recv() {
                     while let Ok(n) = req_rx.try_recv() {
                         latest = n;
@@ -1237,7 +1232,7 @@ impl App for MeUi {
                 None => {
                     self.blur_since = Some(Instant::now());
                     let w = ui.waker();
-                    let _ = std::thread::Builder::new().name("me-blur-wake".into()).spawn(move || {
+                    let _ = std::thread::Builder::new().name("fs-blur-wake".into()).spawn(move || {
                         std::thread::sleep(Duration::from_millis(180));
                         w.wake();
                     });
@@ -1543,7 +1538,7 @@ impl App for MeUi {
                                     .text_size(11.0)
                                     .truncate();
                             } else {
-                                ui.text("索引服务未连接 · 请手动运行 me serve --quiet")
+                                ui.text("索引服务未连接 · 请手动运行 flashsearch serve --quiet")
                                     .text_color(p.danger)
                                     .text_size(11.0)
                                     .truncate();
@@ -1687,7 +1682,7 @@ fn main() -> Result<(), cpui::Error> {
         Ok(Acquired::Held(i)) => Some(i),
         Ok(Acquired::Forwarded) => return Ok(()),
         Err(e) => {
-            eprintln!("[me-ui] single instance unavailable: {e}");
+            eprintln!("[flashsearch-ui] single instance unavailable: {e}");
             None
         }
     };
@@ -1725,12 +1720,12 @@ fn main() -> Result<(), cpui::Error> {
     let mut registered: Option<String> = None;
     for cand in &candidates {
         if let Some(sc) = Shortcut::parse(cand) {
-            match shortcuts.register(sc, "呼出 mac-everything 搜索") {
+            match shortcuts.register(sc, "呼出 Flash Search") {
                 Ok(()) => {
                     registered = Some(cand.clone());
                     break;
                 }
-                Err(e) => eprintln!("[me-ui] shortcut {cand} unavailable: {e}"),
+                Err(e) => eprintln!("[flashsearch-ui] shortcut {cand} unavailable: {e}"),
             }
         }
     }
@@ -1755,7 +1750,7 @@ fn main() -> Result<(), cpui::Error> {
         .skip_taskbar(true)
         .focused(true)
         .visible(true);
-    let mut app = MeUi::new(shortcuts);
+    let mut app = FlashUi::new(shortcuts);
     app.shortcut_key = registered.unwrap_or_else(|| "ctrl-alt-space".into());
     app.shortcut_label = if label.is_empty() { shortcut_label(&app.shortcut_key) } else { label };
     app.limit = limit;

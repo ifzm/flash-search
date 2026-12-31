@@ -1,10 +1,10 @@
 # Flash Search（闪电搜索）
 
-> 原 mac-everything，现已更名为 **Flash Search**（中文名：闪电搜索）。macOS 版本已可用；Windows 版本与开源准备进行中。
+> 原 flash-search，现已更名为 **Flash Search**（中文名：闪电搜索）。macOS 版本已可用；Windows 版本与开源准备进行中。
 
 macOS 上的 Everything：自建全盘文件名索引（`getattrlistbulk` 并行爬取 + mmap 持久化 + FSEvents 增量），本地回环 HTTP 给 uTools 插件用，菜单栏图标常驻。不依赖 Spotlight / `mdfind`。
 
-设计与实测记录见 `../docs/mac-everything-analysis.md`（§13–§20）。
+设计与实测记录见 `../docs/flash-search-analysis.md`（§13–§20）。
 
 ## 性能摘要（2.89M 条目 / 928k 唯一名 / M1 Max / 无 FDA）
 
@@ -73,7 +73,7 @@ PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 8. **`in:` 无词查询**：总数 = `SUB_COUNT`（O(1)；带 `type:` 时用 `DIR_ORD`/`SUBK` 的每 kind 子树计数 O(1)）− 子树内墓碑 + overlay 新增；命中用 `LEN_SORTED` 或 `K_RANK` 的 by-name/by-kind 排名序扫描；命中用 `LEN_SORTED` 按排名序扫描并做 O(1) 的 DFS 区间归属判断，overlay 条目按 key 合并；小/稀疏子树（≤2 万条）走流式遍历。`in:/` 0.050ms。`in:`+`ext:` 走扩展名倒排。
 9. 其余（多词、否定、组合过滤、后缀等）走遗留通用路径，但锚点词也改用倒排取候选；`in:`+`kind:`+扩展名等组合也走快速路径（`overlay_scope_pairs` 按层合并 overlay）；其余走流式 Top-K（有界堆，total 精确）。
 
-分层依据：`SORTED_NAMES`/`LC_SORTED` 给前缀与精确；n-gram 给子串/词首；加速槽把最热的短词（也是旧引擎最慢的一类）变成预计算答案。所有加速槽的排名排序键与旧引擎逐位一致（`score, 调整后长度, id`），`me diffquery` 对拍 1398 项（含 overlay 增删改、7–12 字节长词、`in:`+`type:` 组合）全部零差异；`in:` / `in:`+`type:` / `in:`+`ext:` 快路径与参考流式遍历（`ME_NO_IN_FAST=1`）74 组查询逐字段零差异（except 活文件数随 FS 变动）。
+分层依据：`SORTED_NAMES`/`LC_SORTED` 给前缀与精确；n-gram 给子串/词首；加速槽把最热的短词（也是旧引擎最慢的一类）变成预计算答案。所有加速槽的排名排序键与旧引擎逐位一致（`score, 调整后长度, id`），`flashsearch diffquery` 对拍 1398 项（含 overlay 增删改、7–12 字节长词、`in:`+`type:` 组合）全部零差异；`in:` / `in:`+`type:` / `in:`+`ext:` 快路径与参考流式遍历（`FS_NO_IN_FAST=1`）74 组查询逐字段零差异（except 活文件数随 FS 变动）。
 
 ## 状态
 
@@ -81,14 +81,14 @@ PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 |---|---|
 | 并行爬取（`getattrlistbulk`、fd 传递 `openat`） | ✅ 2.89M 条 ~12.5s（syscall/IO 下限，见分析文档） |
 | 索引构建（多线程 n-gram，8 线程） | ✅ 总计 ~16.5–16.9s（爬取 12.5s + gram/长词 3.4s）；写盘 0.2s；峰值 RSS ~790–840MB |
-| 查询引擎（加速槽 1–12 字节 / 倒排 / 前缀 / 拼音 / kind 加速 / in: 与 in:+kind O(1) / 精确总数） | ✅ 见上表；`me diffquery` 1398 项零差异 |
+| 查询引擎（加速槽 1–12 字节 / 倒排 / 前缀 / 拼音 / kind 加速 / in: 与 in:+kind O(1) / 精确总数） | ✅ 见上表；`flashsearch diffquery` 1398 项零差异 |
 | FSEvents 增量 + overlay/journal | ✅ 增删改名/子树 0.12–0.33s；重启回放 |
 | 后台重建 + 原子切换、丢事件自愈 | ✅ `/rebuild`；重建期间查询不中断 |
 | HTTP API（keep-alive、TCP_NODELAY、单次写） | ✅ `/search` `/health` `/stats` `/pause` `/resume` `/rebuild` |
 | 拼音首字母（含 overlay 新名） | ✅ `sjbg` → 审计报告 |
 | uTools 插件（over 匹配、防抖 12ms、键盘） | ✅ `plugin/` |
-| 原生搜索面板 UI（CPUI，LSUIElement 菜单栏 App、无 Dock 图标） | ✅ `ui/`（`me-ui`，全局快捷键 ⌃⌥Space、虚拟列表、右键菜单、状态条） |
-| 菜单栏托盘（旧 Swift，5s 轮询） | ✅ `tray/Tray.swift`（已被 me-ui 内置 Tray 取代） |
+| 原生搜索面板 UI（CPUI，LSUIElement 菜单栏 App、无 Dock 图标） | ✅ `ui/`（`flashsearch-ui`，全局快捷键 ⌃⌥Space、虚拟列表、右键菜单、状态条） |
+| 菜单栏托盘（旧 Swift，5s 轮询） | ✅ `tray/Tray.swift`（已被 flashsearch-ui 内置 Tray 取代） |
 | App 打包与 LaunchAgent 安装 | ✅ `scripts/build-app.sh` / `scripts/install.sh`（`dist/Flash Search.app`） |
 
 ## 快速开始
@@ -97,18 +97,18 @@ PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 sh scripts/build-app.sh    # 构建 dist/Flash Search.app（含 daemon 与 CPUI 界面，6.8MB）
 sh scripts/install.sh      # 安装到 ~/Applications + 两个 LaunchAgent（com.flashsearch.*）
 # 或直接：open dist/Flash Search.app
-# 系统设置 → 隐私与安全性 → 完全磁盘访问 → 加入 ~/.local/bin/me
+# 系统设置 → 隐私与安全性 → 完全磁盘访问 → 加入 ~/Applications/Flash Search.app/Contents/MacOS/flashsearch
 # uTools 开发者工具导入 plugin/ 目录
 ```
 
 ## CLI
 
 ```
-me serve [--port N] [--rebuild] [--root P]...   常驻服务（首次自动建索引）
-me index [--root P]...                          重建索引并重置 journal/state
-me diffquery [--n N]                            新旧引擎对拍（需已有索引，1396 项）
-me qstat <term>...                              打印词项倒排规模与稳态耗时（诊断）
-me search / bench / verify / attrs / roots      开发与回归工具
+flashsearch serve [--port N] [--rebuild] [--root P]...   常驻服务（首次自动建索引）
+flashsearch index [--root P]...                          重建索引并重置 journal/state
+flashsearch diffquery [--n N]                            新旧引擎对拍（需已有索引，1396 项）
+flashsearch qstat <term>...                              打印词项倒排规模与稳态耗时（诊断）
+flashsearch search / bench / verify / attrs / roots      开发与回归工具
 ```
 
 ## 查询语法
@@ -117,7 +117,7 @@ me search / bench / verify / attrs / roots      开发与回归工具
 
 ## HTTP API
 
-`127.0.0.1` 随机端口，`{port, token}` 在 `~/Library/Application Support/mac-everything/endpoint.json`（0600），请求带 `Authorization: Bearer <token>`。持久连接（keep-alive）可复用。
+`127.0.0.1` 随机端口，`{port, token}` 在 `~/Library/Application Support/flash-search/endpoint.json`（0600），请求带 `Authorization: Bearer <token>`。持久连接（keep-alive）可复用。
 
 ```
 GET /search?q=readme&limit=20  → {"took_ms":0.118,"total":21074,"names":396,"hits":[{"name","path","kind","size","mtime"}]}
@@ -142,18 +142,18 @@ src/watch.rs    FSEvents 回调（重建期缓存事件）→ apply_batch → �
 src/query.rs    v4 快路径（加速槽/倒排/前缀/拼音）+ 遗留通用引擎（多词/过滤）
 src/server.rs   keep-alive HTTP、生命周期、journal 回放、后台重建与原子切换
 src/main.rs     CLI、默认根/排除、FDA 探测、diffquery/qstat
-ui/             原生搜索面板（me-ui，CPUI + cpui-desktop；assets/AppIcon.icns）
-tray/Tray.swift 旧 Swift 菜单栏控制器（已被 me-ui 内置 Tray 取代）
+ui/             原生搜索面板（flashsearch-ui，CPUI + cpui-desktop；assets/AppIcon.icns）
+tray/Tray.swift 旧 Swift 菜单栏控制器（已被 flashsearch-ui 内置 Tray 取代）
 plugin/         uTools 插件（plugin.json + index.html）
 scripts/        build-app.sh 打包 / install.sh 安装 / uninstall.sh 卸载
 ```
 
 ## 已知限制
 
-1. **构建峰值内存 ~790–840MB**：爬取自身峰值 489MB（worker 条目/名字表）与 n-gram 构建（线程堆/倒排缓冲 ~340MB）虽在阶段边界做压力释放，仍会叠加；彻底解决需边构建边写盘的分段落盘。时间 ~16.5s；`ME_NGRAM_THREADS=4` 可压低峰值、慢约 1s。
+1. **构建峰值内存 ~790–840MB**：爬取自身峰值 489MB（worker 条目/名字表）与 n-gram 构建（线程堆/倒排缓冲 ~340MB）虽在阶段边界做压力释放，仍会叠加；彻底解决需边构建边写盘的分段落盘。时间 ~16.5s；`FS_NGRAM_THREADS=4` 可压低峰值、慢约 1s。
 2. **长词高扇出查询**：`config`（6530 匹配名）0.52ms 是逐名验证/打分的内存下限；`type:dir per`（高频 2–3 字节词 + 类型过滤）为了精确总数放弃加速槽走完整倒排，1.2ms。
 3. **归档压缩走内存合并**：journal 归档段超 128MB 或 overlay >30 万条时后台 `BuiltIndex::from_live`（~4.4s，不爬盘）重建；丢事件/手动 `/rebuild` 仍全量重爬（~16.5s）。
 4. **`in:` 到符号链接目录（如 `in:/tmp`、`in:/etc`）**：根目录在索引里是 symlink 而非 dir，解析不中后回落通用扫描，会给出整库级 `names` 计数；纯 `in:` 数字目录不受影响。
-4. `me index` 在 daemon 运行时自动转成对 `/rebuild` 的请求并等待完成；`me serve` 第二次启动会直接退出（单实例锁）；`/pause` 期间丢失的变更仍需下次事件或重建补齐。
+4. `flashsearch index` 在 daemon 运行时自动转成对 `/rebuild` 的请求并等待完成；`flashsearch serve` 第二次启动会直接退出（单实例锁）；`/pause` 期间丢失的变更仍需下次事件或重建补齐。
 5. 拼音仅对单关键词纯 ASCII 小写字母生效；`^`/`$`/过滤/多词不走拼音。
 6. 托盘 5s 轮询 `/health`；`/pause` 期间丢失的变更需等该目录下次事件或重建补齐。

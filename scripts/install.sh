@@ -32,7 +32,7 @@ cat > "$DAEMON_PLIST" <<PLIST
 <dict>
     <key>Label</key><string>com.flashsearch.daemon</string>
     <key>ProgramArguments</key>
-    <array><string>$APP/Contents/MacOS/me</string><string>serve</string><string>--quiet</string></array>
+    <array><string>$APP/Contents/MacOS/flashsearch</string><string>serve</string><string>--quiet</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -51,7 +51,7 @@ cat > "$UI_PLIST" <<PLIST
 <dict>
     <key>Label</key><string>com.flashsearch.ui</string>
     <key>ProgramArguments</key>
-    <array><string>$APP/Contents/MacOS/me-ui</string></array>
+    <array><string>$APP/Contents/MacOS/flashsearch-ui</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -75,7 +75,7 @@ Installed:
 
 Next steps:
 1. Full Disk Access (one time): System Settings > Privacy & Security > Full Disk Access
-   > + > ~/Applications/Flash Search.app/Contents/MacOS/me
+   > + > ~/Applications/Flash Search.app/Contents/MacOS/flashsearch
 2. Hotkey: ⌃⌥Space (configurable in ~/Library/Application Support/Flash Search/ui-config.json
    or in the app's settings window). Menu-bar / Dock icon also opens the launcher.
 MSG

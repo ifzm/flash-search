@@ -1,11 +1,11 @@
 [package]
-name = "mac-everything"
+name = "flash-search"
 version = "0.1.0"
 edition = "2021"
 description = "Everything-style whole-disk file search for macOS, with a uTools front-end"
 
 [[bin]]
-name = "me"
+name = "flashsearch"
 path = "src/main.rs"
 
 [dependencies]

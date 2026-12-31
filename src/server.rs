@@ -82,7 +82,7 @@ fn home_dir() -> PathBuf {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("ME_DATA_DIR") {
+    if let Ok(d) = std::env::var("FS_DATA_DIR") {
         return PathBuf::from(d);
     }
     let base = home_dir().join("Library/Application Support");
@@ -115,7 +115,7 @@ pub fn state_path() -> PathBuf {
 
 /// Current journal segment size that triggers a rotation (default 32MB).
 pub fn journal_segment_limit() -> u64 {
-    let mb = std::env::var("ME_JOURNAL_SEG_MB")
+    let mb = std::env::var("FS_JOURNAL_SEG_MB")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| *v > 0.0)
@@ -125,7 +125,7 @@ pub fn journal_segment_limit() -> u64 {
 
 /// Total archived journal bytes that trigger a compaction rebuild (default 128MB).
 pub fn journal_archive_limit() -> u64 {
-    let mb = std::env::var("ME_JOURNAL_ARCHIVE_MB")
+    let mb = std::env::var("FS_JOURNAL_ARCHIVE_MB")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| *v > 0.0)

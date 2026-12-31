@@ -877,9 +877,9 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                 None => resolve_root_children(index, ip),
             };
             if !roots.is_empty() {
-                // ME_NO_IN_FAST forces the reference streaming walk (used by
+                // FS_NO_IN_FAST forces the reference streaming walk (used by
                 // the differential test of the in: fast paths).
-                let allow_fast = !std::env::var_os("ME_NO_IN_FAST").is_some();
+                let allow_fast = !std::env::var_os("FS_NO_IN_FAST").is_some();
                 if allow_fast {
                     if q.exts.is_empty() {
                         if let Some(r) = fast_in_browse(index, dir_opt, ip, limit, t0, q.kind) {

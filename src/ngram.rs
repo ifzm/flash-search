@@ -344,7 +344,7 @@ pub fn build(
     overlap_src: Option<(&[u8], &[u32])>,
     kind_counts: Option<&[u32]>,
 ) -> GramData {
-    let timing = std::env::var_os("ME_TIMING").is_some();
+    let timing = std::env::var_os("FS_TIMING").is_some();
     let t0 = std::time::Instant::now();
     let mut tl = t0;
     macro_rules! stage {
@@ -358,7 +358,7 @@ pub fn build(
     }
     let n_names = arena_off.len() - 1;
     let threads = if n_names >= 50_000 {
-        std::env::var("ME_NGRAM_THREADS")
+        std::env::var("FS_NGRAM_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 1)
@@ -573,7 +573,7 @@ pub fn build(
             }
         }
     }
-    if std::env::var_os("ME_TIMING").is_some() {
+    if std::env::var_os("FS_TIMING").is_some() {
         let tot: usize = long_count.iter().map(|m| m.len()).sum();
         eprintln!("[ngram] long_count keys={} per-len={:?} t={:.2}s", tot, long_count.iter().map(|m| m.len()).collect::<Vec<_>>(), t0.elapsed().as_secs_f64());
     }
