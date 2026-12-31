@@ -1,15 +1,18 @@
 mod crawl;
 mod index;
+mod overlay;
 mod query;
 mod server;
 mod sys;
+mod watch;
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
 use crawl::CrawlOpts;
-use index::{BuiltIndex, KIND_DIR, KIND_FILE, KIND_LINK, KIND_OTHER};
+use index::{BuiltIndex, LiveIndex, KIND_DIR, KIND_FILE, KIND_LINK, KIND_OTHER};
+use overlay::Overlay;
 use query::Query;
 
 fn home() -> Option<String> {
@@ -103,6 +106,9 @@ pub fn default_opts(roots: &[String]) -> CrawlOpts {
             format!("{}/Library/Caches", h),
             format!("{}/.Trash", h),
             format!("{}/Library/CloudStorage", h),
+            // Never index our own data dir: writing the journal there would
+            // make the watcher see its own writes (feedback loop).
+            server::data_dir().to_string_lossy().into_owned(),
         ] {
             opts.skip_prefixes.push(p.into_bytes());
         }
@@ -196,6 +202,10 @@ fn cmd_index(args: &[String]) {
     let (extra_roots, _) = parse_common(args);
     let roots = default_roots_for(&extra_roots);
     let opts = default_opts(&roots);
+    // Remember where the event history stands *before* crawling, so the
+    // watcher can resume from here without missing changes made during the
+    // crawl.
+    let since = unsafe { watch::FSEventsGetCurrentEventId() };
     let t0 = Instant::now();
     let built = BuiltIndex::build(&roots, &opts);
     let build = t0.elapsed();
@@ -225,6 +235,10 @@ fn cmd_index(args: &[String]) {
                 has_fda()
             );
             println!("saved {}", path.display());
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::write(parent.join("journal.bin"), b"");
+                let _ = std::fs::write(parent.join("state.txt"), format!("{} 0\n", since));
+            }
         }
         Err(e) => {
             eprintln!("save failed: {}", e);
@@ -425,8 +439,10 @@ fn cmd_search(args: &[String]) {
         meta.unreadable
     );
 
+    let ov = Overlay::new(view.entries.len() as u32, view.n_names() as u32);
+    let live = LiveIndex { base: view, ov: &ov };
     let q = Query::parse(&qparts.join(" "), home().as_deref());
-    let res = query::search(&view, &q, limit);
+    let res = query::search(&live, &q, limit);
     println!(
         "query   {:?} -> {} hits / {} matching ({} names matched) in {:.3} ms",
         q.raw,

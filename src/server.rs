@@ -1,15 +1,16 @@
-//! Local HTTP API for the uTools plugin (and anything else that wants to talk
-//! to the index). Loopback only, bearer token, read-only endpoints.
+//! Local HTTP API + daemon lifecycle: index load, journal replay, watcher.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::index::{unix_now, BuiltIndex, IndexView, MappedIndex};
+use crate::index::{unix_now, BuiltIndex, IndexView, LiveIndex, MappedIndex};
+use crate::overlay::{self, Overlay};
 use crate::query::{search, Query};
+use crate::watch;
 
 pub enum IndexHolder {
     Built(BuiltIndex),
@@ -25,8 +26,37 @@ impl IndexHolder {
     }
 }
 
+pub struct Journal {
+    pub file: Option<std::fs::File>,
+    pub bytes: u64,
+}
+
+impl Journal {
+    pub fn append(&mut self, rec: &[u8]) {
+        if let Some(f) = self.file.as_mut() {
+            if f.write_all(rec).is_ok() {
+                self.bytes += rec.len() as u64;
+            }
+        }
+    }
+    pub fn flush(&mut self) {
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.flush();
+        }
+    }
+}
+
 pub struct Shared {
     pub index: IndexHolder,
+    pub overlay: RwLock<Overlay>,
+    pub journal: Mutex<Journal>,
+    pub paused: AtomicBool,
+    pub rescan_needed: AtomicBool,
+    pub last_event_id: AtomicU64,
+    pub journal_bytes: AtomicU64,
+    pub roots: Vec<String>,
+    /// Absolute path of the daemon's data dir, to skip its own events.
+    pub data_dir: Vec<u8>,
     pub token: String,
     pub started: Instant,
     pub queries: AtomicU64,
@@ -48,6 +78,18 @@ pub fn index_path() -> PathBuf {
     data_dir().join("index.bin")
 }
 
+pub fn journal_path() -> PathBuf {
+    data_dir().join("journal.bin")
+}
+
+pub fn state_path() -> PathBuf {
+    data_dir().join("state.txt")
+}
+
+pub fn rebuild_flag_path() -> PathBuf {
+    data_dir().join("rebuild.flag")
+}
+
 pub fn endpoint_path() -> PathBuf {
     data_dir().join("endpoint.json")
 }
@@ -62,6 +104,27 @@ pub fn random_token() -> String {
         s.push_str(&format!("{:02x}", b));
     }
     s
+}
+
+// ---------------------------------------------------------------------------
+// Watcher state file: "<last_event_id> <journal_bytes>"
+// ---------------------------------------------------------------------------
+
+fn read_state() -> (u64, u64) {
+    let s = std::fs::read_to_string(state_path()).unwrap_or_default();
+    let mut it = s.split_whitespace();
+    let id = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let jl = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    (id, jl)
+}
+
+/// Persist the watcher's position. Called from the watcher thread after each
+/// batch; `last_event_id` is the highest event id applied.
+pub fn write_state(shared: &Shared, last_event_id: u64) {
+    let jb = shared.journal_bytes.load(Ordering::Relaxed);
+    let tmp = state_path().with_extension("tmp");
+    let _ = std::fs::write(&tmp, format!("{} {}\n", last_event_id, jb));
+    let _ = std::fs::rename(&tmp, state_path());
 }
 
 // ---------------------------------------------------------------------------
@@ -202,17 +265,19 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
         return respond(&mut stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
     }
 
-    let view = shared.index.view();
-    let meta = view.meta;
+    let base = shared.index.view();
+    let meta = *base.meta;
+    let ov_len = shared.overlay.read().unwrap().entries.len();
+
     match path {
         "/health" => {
             let mut s = String::new();
             s.push_str("{\"ok\":true,\"version\":\"");
             s.push_str(env!("CARGO_PKG_VERSION"));
             s.push_str("\",\"entries\":");
-            s.push_str(&meta.total().to_string());
+            s.push_str(&(meta.total() + ov_len as u64).to_string());
             s.push_str(",\"names\":");
-            s.push_str(&view.n_names().to_string());
+            s.push_str(&base.n_names().to_string());
             s.push_str(",\"built_at\":");
             s.push_str(&meta.built_at.to_string());
             s.push_str(",\"index_age_s\":");
@@ -221,8 +286,20 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
             s.push_str(&(meta.crawl_nanos / 1_000_000).to_string());
             s.push_str(",\"unreadable_dirs\":");
             s.push_str(&meta.unreadable.to_string());
+            s.push_str(",\"overlay_entries\":");
+            s.push_str(&ov_len.to_string());
+            s.push_str(",\"overlay_names\":");
+            s.push_str(&shared.overlay.read().unwrap().names.len().to_string());
+            s.push_str(",\"journal_bytes\":");
+            s.push_str(&shared.journal_bytes.load(Ordering::Relaxed).to_string());
+            s.push_str(",\"paused\":");
+            s.push_str(if shared.paused.load(Ordering::Relaxed) { "true" } else { "false" });
+            s.push_str(",\"rescan_needed\":");
+            s.push_str(if shared.rescan_needed.load(Ordering::Relaxed) { "true" } else { "false" });
+            s.push_str(",\"last_event_id\":");
+            s.push_str(&shared.last_event_id.load(Ordering::Relaxed).to_string());
             s.push_str(",\"roots\":[");
-            for (i, r) in view.roots.iter().enumerate() {
+            for (i, r) in base.roots.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
                 }
@@ -237,7 +314,7 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
             let rss = rss_bytes() as f64 / 1e6;
             let lats = shared.latencies_ns.lock().unwrap();
             let (p50, p95) = percentiles(&lats);
-            let mut s = format!(
+            let s = format!(
                 "{{\"rss_mb\":{:.1},\"uptime_s\":{},\"queries\":{},\"p50_ms\":{:.2},\"p95_ms\":{:.2}}}",
                 rss,
                 shared.started.elapsed().as_secs(),
@@ -245,8 +322,15 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
                 p50 / 1e6,
                 p95 / 1e6
             );
-            s.push('\n');
             respond(&mut stream, "200 OK", &s);
+        }
+        "/pause" => {
+            shared.paused.store(true, Ordering::Relaxed);
+            respond(&mut stream, "200 OK", r#"{"paused":true}"#);
+        }
+        "/resume" => {
+            shared.paused.store(false, Ordering::Relaxed);
+            respond(&mut stream, "200 OK", r#"{"paused":false}"#);
         }
         "/search" => {
             let qraw = query_param(query, "q").unwrap_or_default();
@@ -255,7 +339,10 @@ fn handle(mut stream: TcpStream, shared: &Shared) {
                 .unwrap_or(20)
                 .clamp(1, 200);
             let q = Query::parse(&qraw, home_dir().to_str());
-            let res = search(&view, &q, limit);
+            let ov = shared.overlay.read().unwrap();
+            let live = LiveIndex { base, ov: &ov };
+            let res = search(&live, &q, limit);
+            drop(ov);
             shared.queries.fetch_add(1, Ordering::Relaxed);
             {
                 let mut l = shared.latencies_ns.lock().unwrap();
@@ -317,7 +404,6 @@ fn rss_bytes() -> u64 {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 
-/// Take an exclusive lock; returns None if another instance already holds it.
 pub fn acquire_single_instance(dir: &Path) -> Option<std::fs::File> {
     std::fs::create_dir_all(dir).ok()?;
     let f = std::fs::OpenOptions::new()
@@ -343,9 +429,20 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
     let _lock = acquire_single_instance(&dir);
 
     let idx_path = index_path();
+    let jpath = journal_path();
     let token = random_token();
 
-    let holder = if rebuild || !idx_path.exists() {
+    let flag = rebuild_flag_path();
+    let (saved_id, saved_jlen) = read_state();
+    // A journal that has grown large is cheaper to fold by re-crawling than
+    // to replay.
+    const JOURNAL_REBUILD_LIMIT: u64 = 32 * 1024 * 1024;
+    let rebuild = rebuild || flag.exists() || !idx_path.exists() || saved_jlen > JOURNAL_REBUILD_LIMIT;
+    let _ = std::fs::remove_file(&flag);
+
+    let mut since_when;
+    let holder = if rebuild {
+        let since = unsafe { watch::FSEventsGetCurrentEventId() };
         if !quiet {
             eprintln!("[me] building index (this happens once)...");
         }
@@ -364,22 +461,64 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
             );
         }
         built.save(&idx_path)?;
-        // Keep the freshly built index in memory; no need to map it back.
+        // Fresh base: no journal to replay.
+        let _ = std::fs::write(&jpath, b"");
+        let _ = std::fs::write(state_path(), format!("{} 0\n", since));
+        since_when = since;
         IndexHolder::Built(built)
     } else {
+        since_when = if saved_id == 0 { watch::SINCE_NOW } else { saved_id };
         IndexHolder::Mapped(MappedIndex::open(&idx_path)?)
     };
 
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    let port = listener.local_addr()?.port();
+    // Replay journal into the overlay.
+    let view = holder.view();
+    let base_entries = view.entries.len() as u32;
+    let base_names = view.n_names() as u32;
+    let mut ov = Overlay::new(base_entries, base_names);
+    let mut journal_bytes = 0u64;
+    if !rebuild {
+        if let Ok(bytes) = std::fs::read(&jpath) {
+            let valid = bytes.len().min(saved_jlen as usize);
+            let consumed = overlay::replay(&bytes[..valid], &view, &mut ov);
+            journal_bytes = consumed as u64;
+            if consumed != bytes.len() {
+                // Drop a torn tail so the journal stays parseable.
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&jpath) {
+                    let _ = f.set_len(consumed as u64);
+                }
+            }
+        }
+    }
+    let jfile = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&jpath)?;
+    let roots: Vec<String> = view.roots.to_vec();
+    use std::os::unix::ffi::OsStrExt;
+    let data_dir_bytes: Vec<u8> = dir.as_os_str().as_bytes().to_vec();
 
-    let shared = std::sync::Arc::new(Shared {
+    let shared = Arc::new(Shared {
         index: holder,
+        overlay: RwLock::new(ov),
+        journal: Mutex::new(Journal {
+            file: Some(jfile),
+            bytes: journal_bytes,
+        }),
+        paused: AtomicBool::new(false),
+        rescan_needed: AtomicBool::new(false),
+        last_event_id: AtomicU64::new(if since_when == watch::SINCE_NOW { 0 } else { since_when }),
+        journal_bytes: AtomicU64::new(journal_bytes),
+        roots,
+        data_dir: data_dir_bytes,
         token: token.clone(),
         started: Instant::now(),
         queries: AtomicU64::new(0),
         latencies_ns: Mutex::new(Vec::new()),
     });
+
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let port = listener.local_addr()?.port();
 
     // Publish endpoint for clients.
     let ep = format!(
@@ -392,8 +531,17 @@ pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std
     std::fs::write(&ep_path, ep)?;
     let _ = chmod_600(&ep_path);
     if !quiet {
-        eprintln!("[me] listening on 127.0.0.1:{} (endpoint: {})", port, ep_path.display());
+        eprintln!(
+            "[me] listening on 127.0.0.1:{} (journal {} bytes replayed, {} overlay entries)",
+            port,
+            journal_bytes,
+            shared.overlay.read().unwrap().entries.len()
+        );
     }
+
+    // Start watching after the endpoint is up, so a failed watcher never
+    // blocks serving.
+    watch::spawn(shared.clone(), since_when);
 
     let mut handles = Vec::new();
     for _ in 0..3 {
@@ -419,7 +567,7 @@ fn chmod_600(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-/// Poll the endpoint file (used by clients/tests).
+/// Read `{port, token}` from the endpoint file (used by tests / CLI).
 #[allow(dead_code)]
 pub fn read_endpoint() -> Option<(u16, String)> {
     let s = std::fs::read_to_string(endpoint_path()).ok()?;
