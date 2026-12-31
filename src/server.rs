@@ -85,7 +85,19 @@ pub fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("ME_DATA_DIR") {
         return PathBuf::from(d);
     }
-    home_dir().join("Library/Application Support/mac-everything")
+    let base = home_dir().join("Library/Application Support");
+    let new = base.join("Flash Search");
+    let old = base.join("mac-everything");
+    if old.exists() && !new.join("index.bin").exists() {
+        // new may have been pre-created empty by the installer (log dir)
+        if new.exists() {
+            let _ = std::fs::remove_dir(&new);
+        }
+        if !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+    new
 }
 
 pub fn index_path() -> PathBuf {

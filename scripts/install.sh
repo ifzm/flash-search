@@ -1,19 +1,27 @@
 #!/bin/sh
-# Build and install mac-everything as a menu-bar app (LSUIElement, no Dock
-# icon) plus a background daemon LaunchAgent.
+# Build and install Flash Search as a menu-bar / Dock app (LSUIElement) plus a
+# background index daemon LaunchAgent.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_SRC="$ROOT/dist/mac-everything.app"
+APP_SRC="$ROOT/dist/Flash Search.app"
 APP_DIR="$HOME/Applications"
-APP="$APP_DIR/mac-everything.app"
-DATA_DIR="$HOME/Library/Application Support/mac-everything"
+APP="$APP_DIR/Flash Search.app"
+DATA_DIR="$HOME/Library/Application Support/Flash Search"
 AGENTS="$HOME/Library/LaunchAgents"
-DAEMON_PLIST="$AGENTS/com.maceverything.daemon.plist"
-UI_PLIST="$AGENTS/com.maceverything.ui.plist"
+DAEMON_PLIST="$AGENTS/com.flashsearch.daemon.plist"
+UI_PLIST="$AGENTS/com.flashsearch.ui.plist"
 UID_="$(id -u)"
 
 sh "$ROOT/scripts/build-app.sh"
 mkdir -p "$APP_DIR" "$DATA_DIR" "$AGENTS"
+
+# clean up pre-rename install
+for old in "$AGENTS/com.maceverything.daemon.plist" "$AGENTS/com.maceverything.ui.plist" "$AGENTS/com.maceverything.tray.plist"; do
+    [ -f "$old" ] && launchctl bootout "gui/$UID_" "$old" 2>/dev/null || true
+    rm -f "$old"
+done
+rm -rf "$APP_DIR/mac-everything.app"
+
 rm -rf "$APP"
 cp -R "$APP_SRC" "$APP"
 
@@ -22,7 +30,7 @@ cat > "$DAEMON_PLIST" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.maceverything.daemon</string>
+    <key>Label</key><string>com.flashsearch.daemon</string>
     <key>ProgramArguments</key>
     <array><string>$APP/Contents/MacOS/me</string><string>serve</string><string>--quiet</string></array>
     <key>RunAtLoad</key><true/>
@@ -41,7 +49,7 @@ cat > "$UI_PLIST" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.maceverything.ui</string>
+    <key>Label</key><string>com.flashsearch.ui</string>
     <key>ProgramArguments</key>
     <array><string>$APP/Contents/MacOS/me-ui</string></array>
     <key>RunAtLoad</key><true/>
@@ -61,13 +69,13 @@ done
 cat <<'MSG'
 
 Installed:
-  ~/Applications/mac-everything.app   (menu-bar app, no Dock icon)
-  ~/Library/LaunchAgents/com.maceverything.daemon.plist
-  ~/Library/LaunchAgents/com.maceverything.ui.plist
+  ~/Applications/Flash Search.app   (Flash Search · 闪电搜索)
+  ~/Library/LaunchAgents/com.flashsearch.daemon.plist
+  ~/Library/LaunchAgents/com.flashsearch.ui.plist
 
 Next steps:
 1. Full Disk Access (one time): System Settings > Privacy & Security > Full Disk Access
-   > + > ~/Applications/mac-everything.app/Contents/MacOS/me
-2. Hotkey: ⌃⌥Space (configurable in ~/Library/Application Support/mac-everything/ui-config.json:
-   {"shortcut":"alt-shift-space"}). Menu-bar icon also opens the launcher.
+   > + > ~/Applications/Flash Search.app/Contents/MacOS/me
+2. Hotkey: ⌃⌥Space (configurable in ~/Library/Application Support/Flash Search/ui-config.json
+   or in the app's settings window). Menu-bar / Dock icon also opens the launcher.
 MSG

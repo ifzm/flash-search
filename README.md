@@ -1,4 +1,6 @@
-# mac-everything
+# Flash Search（闪电搜索）
+
+> 原 mac-everything，现已更名为 **Flash Search**（中文名：闪电搜索）。macOS 版本已可用；Windows 版本与开源准备进行中。
 
 macOS 上的 Everything：自建全盘文件名索引（`getattrlistbulk` 并行爬取 + mmap 持久化 + FSEvents 增量），本地回环 HTTP 给 uTools 插件用，菜单栏图标常驻。不依赖 Spotlight / `mdfind`。
 
@@ -87,14 +89,14 @@ PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 | uTools 插件（over 匹配、防抖 12ms、键盘） | ✅ `plugin/` |
 | 原生搜索面板 UI（CPUI，LSUIElement 菜单栏 App、无 Dock 图标） | ✅ `ui/`（`me-ui`，全局快捷键 ⌃⌥Space、虚拟列表、右键菜单、状态条） |
 | 菜单栏托盘（旧 Swift，5s 轮询） | ✅ `tray/Tray.swift`（已被 me-ui 内置 Tray 取代） |
-| App 打包与 LaunchAgent 安装 | ✅ `scripts/build-app.sh` / `scripts/install.sh`（`dist/mac-everything.app`） |
+| App 打包与 LaunchAgent 安装 | ✅ `scripts/build-app.sh` / `scripts/install.sh`（`dist/Flash Search.app`） |
 
 ## 快速开始
 
 ```sh
-sh scripts/build-app.sh    # 构建 dist/mac-everything.app（含 daemon 与 CPUI 界面，6.8MB）
-sh scripts/install.sh      # 安装到 ~/Applications + 两个 LaunchAgent（daemon + 菜单栏 UI）
-# 或直接：open dist/mac-everything.app
+sh scripts/build-app.sh    # 构建 dist/Flash Search.app（含 daemon 与 CPUI 界面，6.8MB）
+sh scripts/install.sh      # 安装到 ~/Applications + 两个 LaunchAgent（com.flashsearch.*）
+# 或直接：open dist/Flash Search.app
 # 系统设置 → 隐私与安全性 → 完全磁盘访问 → 加入 ~/.local/bin/me
 # uTools 开发者工具导入 plugin/ 目录
 ```

@@ -3,7 +3,7 @@
 set -eu
 export PATH="$HOME/.cargo/bin:$PATH"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/dist/mac-everything.app"
+APP="$ROOT/dist/Flash Search.app"
 cd "$ROOT"
 echo "==> building daemon (rust)"
 cargo build --release
@@ -19,9 +19,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>mac-everything</string>
-    <key>CFBundleDisplayName</key><string>mac-everything</string>
-    <key>CFBundleIdentifier</key><string>com.maceverything.ui</string>
+    <key>CFBundleName</key><string>Flash Search</string>
+    <key>CFBundleDisplayName</key><string>Flash Search</string>
+    <key>CFBundleIdentifier</key><string>com.flashsearch.app</string>
     <key>CFBundleVersion</key><string>0.1.0</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleExecutable</key><string>me-ui</string>

@@ -64,7 +64,18 @@ fn data_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    PathBuf::from(home).join("Library/Application Support/mac-everything")
+    let base = PathBuf::from(&home).join("Library/Application Support");
+    let new = base.join("Flash Search");
+    let old = base.join("mac-everything");
+    if old.exists() && !new.join("index.bin").exists() {
+        if new.exists() {
+            let _ = std::fs::remove_dir(&new);
+        }
+        if !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+    new
 }
 
 fn pct_encode(s: &str) -> String {
@@ -339,8 +350,8 @@ struct SearchResp {
 }
 
 fn settings_options() -> Options {
-    Options::new("mac-everything 设置")
-        .app_id("com.maceverything.ui")
+    Options::new("Flash Search 设置")
+        .app_id("com.flashsearch.app")
         .size(WIN_W_WIDE, H_SETTINGS)
         .decorations(false)
         .transparent(true)
@@ -1074,10 +1085,10 @@ impl App for MeUi {
         }
         if !self.tray_tried {
             self.tray_tried = true;
-            match Tray::new("com.maceverything.ui", &tray_icon()) {
+            match Tray::new("com.flashsearch.app", &tray_icon()) {
                 Ok(tray) => {
                     tray.wake_with(app.waker());
-                    tray.set_tooltip("mac-everything");
+                    tray.set_tooltip("Flash Search");
                     tray.set_menu(
                         &TrayMenu::new()
                             .item(TrayItem::new("open", "打开搜索"))
@@ -1664,7 +1675,7 @@ fn shortcut_label(text: &str) -> String {
 }
 
 fn main() -> Result<(), cpui::Error> {
-    let instance = match SingleInstance::acquire("com.maceverything.ui") {
+    let instance = match SingleInstance::acquire("com.flashsearch.app") {
         Ok(Acquired::Held(i)) => Some(i),
         Ok(Acquired::Forwarded) => return Ok(()),
         Err(e) => {
@@ -1672,7 +1683,7 @@ fn main() -> Result<(), cpui::Error> {
             None
         }
     };
-    let shortcuts = GlobalShortcuts::new("com.maceverything.ui")
+    let shortcuts = GlobalShortcuts::new("com.flashsearch.app")
         .expect("global shortcuts (must be created on the main thread)");
     // Configurable via <data dir>/ui-config.json: {"shortcut": "...", "limit": 200}
     let cfg_path = data_dir().join("ui-config.json");
@@ -1726,9 +1737,9 @@ fn main() -> Result<(), cpui::Error> {
     light_theme.font_size = 16.0;
     light_theme.font_size_sm = 12.5;
     light_theme.control_height_sm = 30.0;
-    let options = Options::new("mac-everything")
+    let options = Options::new("Flash Search")
         .themes(light_theme, dark_theme)
-        .app_id("com.maceverything.ui")
+        .app_id("com.flashsearch.app")
         .size(WIN_W + 2.0 * SHADOW_M, H_COMPACT + 2.0 * SHADOW_M)
         .resizable(false)
         .decorations(false)
