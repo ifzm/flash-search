@@ -11,9 +11,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const WIN_W: f32 = 700.0;
-const H_COMPACT: f32 = 94.0;
-const H_EXPANDED: f32 = 498.0;
+const WIN_W: f32 = 780.0;
+const H_COMPACT: f32 = 95.0;
+const H_EXPANDED: f32 = 515.0;
 const ROW_H: f32 = 54.0;
 const LIST_H: f32 = 404.0;
 const LIMIT: usize = 200;
@@ -145,6 +145,26 @@ fn copy_text(text: &str) {
     }
 }
 
+fn file_icon(name: &str) -> IconName {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "xls" | "xlsx" | "csv" | "numbers" | "tsv" => IconName::Table,
+        "md" | "markdown" => IconName::FileMarkdown,
+        "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "java" | "swift" | "html" | "css" | "jsonc" => IconName::FileCode,
+        "json" => IconName::FileJson,
+        "yml" | "yaml" | "toml" | "ini" | "cfg" | "conf" | "plist" => IconName::FileConfig,
+        "zip" | "gz" | "tgz" | "tar" | "7z" | "rar" | "dmg" | "pkg" | "xz" | "bz2" => IconName::FileArchive,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "icns" | "tiff" => IconName::FileImage,
+        "mp4" | "mov" | "avi" | "mkv" | "webm" | "flv" | "m4v" => IconName::FileVideo,
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => IconName::FileAudio,
+        "sh" | "zsh" | "bash" | "fish" | "command" => IconName::FileShell,
+        "lock" => IconName::FileLock,
+        "ttf" | "otf" | "woff" | "woff2" => IconName::FileFont,
+        "pdf" | "doc" | "docx" | "pages" | "rtf" | "txt" | "log" => IconName::FileText,
+        _ => IconName::FileText,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     panel: Color,
@@ -232,6 +252,8 @@ struct MeUi {
     shortcuts: GlobalShortcuts,
     tray: Option<Tray>,
     tray_tried: bool,
+    positioned: bool,
+    shortcut_label: String,
     query: String,
     searched: String,
     results: Vec<Hit>,
@@ -253,6 +275,8 @@ impl MeUi {
             shortcuts,
             tray: None,
             tray_tried: false,
+            positioned: false,
+            shortcut_label: String::new(),
             query: String::new(),
             searched: String::new(),
             results: Vec::new(),
@@ -339,16 +363,6 @@ impl MeUi {
         }
     }
 
-    fn lat_pct(&self, p: f64) -> f64 {
-        if self.lat.len() < 2 {
-            return self.last_ms.unwrap_or(0.0);
-        }
-        let mut v = self.lat.clone();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let i = ((v.len() as f64 - 1.0) * p).round() as usize;
-        v[i.min(v.len() - 1)]
-    }
-
     fn do_open(&mut self, idx: usize, reveal: bool) {
         if let Some(h) = self.results.get(idx) {
             open_path(&h.path, reveal);
@@ -420,21 +434,6 @@ impl App for MeUi {
                 self.toggle_visibility(app);
             }
         }
-        if !self.tray_tried {
-            self.tray_tried = true;
-            if let Ok(tray) = Tray::new("com.maceverything.ui", &tray_icon()) {
-                tray.wake_with(app.waker());
-                tray.set_tooltip("mac-everything");
-                tray.set_menu(
-                    &TrayMenu::new()
-                        .item(TrayItem::new("open", "打开搜索"))
-                        .item(TrayItem::new("rebuild", "重建索引"))
-                        .separator()
-                        .item(TrayItem::new("quit", "退出界面")),
-                );
-                self.tray = Some(tray);
-            }
-        }
         let mut tray_events = Vec::new();
         if let Some(t) = self.tray.as_ref() {
             tray_events.extend(t.events());
@@ -464,6 +463,31 @@ impl App for MeUi {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let p = Palette::for_ui(ui);
+        if !self.positioned {
+            self.positioned = true;
+            if let Some(m) = ui.window_monitor() {
+                let wa = m.work_area;
+                let x = wa.x + (wa.w - WIN_W) / 2.0;
+                let y = wa.y + (wa.h * 0.14).max(56.0);
+                ui.set_window_position(x, y);
+            }
+        }
+        if !self.tray_tried {
+            self.tray_tried = true;
+            self.shortcuts.wake_with(ui.waker());
+            if let Ok(tray) = Tray::new("com.maceverything.ui", &tray_icon()) {
+                tray.wake_with(ui.waker());
+                tray.set_tooltip("mac-everything");
+                tray.set_menu(
+                    &TrayMenu::new()
+                        .item(TrayItem::new("open", "打开搜索"))
+                        .item(TrayItem::new("rebuild", "重建索引"))
+                        .separator()
+                        .item(TrayItem::new("quit", "退出界面")),
+                );
+                self.tray = Some(tray);
+            }
+        }
         if self.last_poll.elapsed() >= Duration::from_millis(1000) {
             self.poll_stats();
         }
@@ -509,17 +533,21 @@ impl App for MeUi {
                             // keep default text menu
                         }
                         // key badge on the right
-                        ui.row().gap(4.0).items_center().children(|ui| {
-                            ui.text("⌥").text_size(11.0).text_color(p.faint);
-                            ui.row()
-                                .px(5.0)
-                                .py(1.0)
-                                .rounded(4.0)
-                                .bg(p.kbd)
-                                .children(|ui| {
-                                    ui.text("Space").text_size(10.0).text_color(p.muted);
-                                });
-                        });
+                        ui.row()
+                            .px(6.0)
+                            .py(2.0)
+                            .rounded(5.0)
+                            .bg(p.kbd)
+                            .children(|ui| {
+                                ui.text(if self.shortcut_label.is_empty() {
+                                    "⌃⌥ Space".to_string()
+                                } else {
+                                    self.shortcut_label.clone()
+                                })
+                                .text_size(10.0)
+                                .text_color(p.muted)
+                                .mono();
+                            });
                     });
 
                 // ---------- results ----------
@@ -544,6 +572,8 @@ impl App for MeUi {
                         let mut clicked: Option<usize> = None;
                         let mut hovered: Option<usize> = None;
                         let mut menu_action: Option<(usize, u8)> = None;
+                        let mut list_resp_opt = None;
+                        ui.column().w_fill().h(LIST_H + 16.0).p(8.0).children(|ui| {
                         let list_resp = ui
                             .list(results.len())
                             .row_height(ROW_H)
@@ -568,8 +598,8 @@ impl App for MeUi {
                                     .children_with_response(|ui| {
                                         let (icon, fg) = match it.kind.as_str() {
                                             "dir" => (IconName::Folder, p.dir_fg),
-                                            "link" => (IconName::FileSearch, p.link_fg),
-                                            _ => (IconName::FileText, p.file_fg),
+                                            "link" => (IconName::Link, p.link_fg),
+                                            _ => (file_icon(&it.name), p.file_fg),
                                         };
                                         ui.row()
                                             .w(32.0)
@@ -647,6 +677,9 @@ impl App for MeUi {
                                     }
                                 }
                             });
+                        list_resp_opt = Some(list_resp);
+                        });
+                        let list_resp = list_resp_opt.unwrap();
                         if let Some(sel) = self.scroll_to.take() {
                             ui.scroll_to_row(&list_resp, sel);
                         }
@@ -671,17 +704,11 @@ impl App for MeUi {
                 let st = &self.stats;
                 ui.row()
                     .w_fill()
-                    .h(33.0)
+                    .h(34.0)
                     .px(12.0)
-                    .gap(9.0)
+                    .gap(10.0)
                     .items_center()
                     .children(|ui| {
-                        let stat = |ui: &mut Ui<'_>, txt: String| {
-                            ui.text(txt)
-                                .text_color(p.muted)
-                                .text_size(11.0)
-                                .truncate();
-                        };
                         if !st.daemon_ok {
                             ui.text(format_args!(
                                 "daemon 不可用：{} · 请确认 me serve 已启动",
@@ -705,38 +732,33 @@ impl App for MeUi {
                                             .truncate();
                                     });
                             }
-                            stat(ui, format!("索引 {} 条", fmt_int(st.entries)));
-                            stat(ui, format!("磁盘 {:.1} MB", st.disk_mb));
-                            stat(ui, format!("内存 {:.1} MB", st.mem_mb));
-                            match self.last_ms {
-                                Some(ms) => {
-                                    ui.text(format!("耗时 {:.2} ms", ms))
+                            let stat = |ui: &mut Ui<'_>, k: &str, v: String| {
+                                ui.row().gap(4.0).items_center().children(|ui| {
+                                    ui.text(k).text_color(p.faint).text_size(11.0);
+                                    ui.text(v).text_color(p.text).text_size(11.0).mono();
+                                });
+                            };
+                            stat(ui, "索引", format!("{} 条", fmt_int(st.entries)));
+                            stat(ui, "磁盘", format!("{:.1} MB", st.disk_mb));
+                            stat(ui, "内存", format!("{:.1} MB", st.mem_mb));
+                            ui.row().gap(4.0).items_center().children(|ui| {
+                                ui.text("耗时").text_color(p.faint).text_size(11.0);
+                                match self.last_ms {
+                                    Some(ms) => ui
+                                        .text(format_args!("{:.2} ms", ms))
                                         .text_color(p.accent)
                                         .text_size(11.0)
-                                        .mono()
-                                        .truncate();
-                                }
-                                None => {
-                                    ui.text("耗时 —")
+                                        .mono(),
+                                    None => ui
+                                        .text("—")
                                         .text_color(p.muted)
-                                        .text_size(11.0)
-                                        .truncate();
-                                }
-                            };
-                            ui.text(format!(
-                                "p50 {:.2} · p95 {:.2}",
-                                self.lat_pct(0.5),
-                                self.lat_pct(0.95)
-                            ))
-                            .text_color(p.muted)
-                            .text_size(11.0)
-                            .mono()
-                            .truncate();
+                                        .text_size(11.0),
+                                };
+                            });
                             if st.rebuilding {
                                 ui.text("后台重建中…")
                                     .text_color(p.accent)
-                                    .text_size(11.0)
-                                    .truncate();
+                                    .text_size(11.0);
                             }
                         }
                     });
@@ -770,24 +792,50 @@ impl App for MeUi {
     }
 }
 
+fn shortcut_label(text: &str) -> String {
+    match text {
+        "ctrl-alt-space" => "⌃⌥ Space".into(),
+        "alt-shift-space" => "⌥⇧ Space".into(),
+        "cmd-shift-space" => "⌘⇧ Space".into(),
+        "alt-space" => "⌥ Space".into(),
+        other => other.into(),
+    }
+}
+
 fn main() -> Result<(), cpui::Error> {
     let shortcuts = GlobalShortcuts::new("com.maceverything.ui")
         .expect("global shortcuts (must be created on the main thread)");
-    let sc = Shortcut::parse("alt-space")
-        .or_else(|| Shortcut::parse("alt-option-space"))
-        .or_else(|| Shortcut::parse("ctrl-alt-space"))
-        .expect("shortcut");
-    if let Err(e) = shortcuts.register(sc, "呼出 mac-everything 搜索") {
-        eprintln!("[me-ui] register alt-space failed ({e}); trying ctrl-alt-space");
-        let alt = Shortcut::parse("ctrl-alt-space").expect("shortcut");
-        if let Err(e2) = shortcuts.register(alt, "呼出 mac-everything 搜索") {
-            eprintln!("[me-ui] register fallback failed: {e2}");
+    // Configurable via <data dir>/ui-config.json: {"shortcut": "ctrl-alt-space"}
+    let cfg_path = data_dir().join("ui-config.json");
+    let preferred = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("shortcut").and_then(|x| x.as_str()).map(|s| s.to_string()));
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(p) = preferred {
+        candidates.push(p);
+    }
+    for c in ["ctrl-alt-space", "alt-shift-space", "cmd-shift-space"] {
+        if !candidates.iter().any(|x| x == c) {
+            candidates.push(c.into());
         }
     }
+    let mut registered: Option<String> = None;
+    for cand in &candidates {
+        if let Some(sc) = Shortcut::parse(cand) {
+            match shortcuts.register(sc, "呼出 mac-everything 搜索") {
+                Ok(()) => {
+                    registered = Some(cand.clone());
+                    break;
+                }
+                Err(e) => eprintln!("[me-ui] shortcut {cand} unavailable: {e}"),
+            }
+        }
+    }
+    let label = registered.as_deref().map(shortcut_label).unwrap_or_default();
     let options = Options::new("mac-everything")
         .app_id("com.maceverything.ui")
         .size(WIN_W, H_COMPACT)
-        .centered()
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -795,5 +843,7 @@ fn main() -> Result<(), cpui::Error> {
         .skip_taskbar(true)
         .focused(true)
         .visible(true);
-    cpui::run(options, MeUi::new(shortcuts))
+    let mut app = MeUi::new(shortcuts);
+    app.shortcut_label = label;
+    cpui::run(options, app)
 }
