@@ -89,6 +89,8 @@ const S_NAMES_OFF: u32 = 12;
 const S_ROOTS: u32 = 13;
 const S_LC_SORTED: u32 = 14;
 const S_LC_COUNT: u32 = 15;
+const S_K_RANK: u32 = 16;
+const S_K_IDS: u32 = 17;
 
 // Gram section ids: group base + offset inside the group.
 const G_GRAM_OFF: u32 = 0;
@@ -112,8 +114,8 @@ const G_COUNT: u32 = 17;
 const GRAM_BASE: u32 = 20; // name n-grams: 20..35
 const PY_GRAM_BASE: u32 = 40; // pinyin n-grams: 40..55
 
-const MAGIC: &[u8; 8] = b"MEIDX7\0\0";
-const VERSION: u32 = 7;
+const MAGIC: &[u8; 8] = b"MEIDX8\0\0";
+const VERSION: u32 = 8;
 const TABLE_HEADER: usize = 128;
 const SECTION_REC: usize = 24;
 
@@ -157,6 +159,10 @@ pub struct IndexView<'a> {
     pub lc_sorted: &'a [u32],
     /// Prefix sums of base entry counts along `lc_sorted`.
     pub lc_count: &'a [u64],
+    /// Per-kind CSR: `k_rank[kind * (n_names + 1) ..]` offsets into `k_ids`,
+    /// which lists entries grouped by (kind, name id) in ascending entry id.
+    pub k_rank: &'a [u32],
+    pub k_ids: &'a [u32],
     pub py_arena: &'a [u8],
     pub py_off: &'a [u32],
     pub names_blob: &'a [u8],
@@ -265,6 +271,17 @@ impl<'a> IndexView<'a> {
         (start, lo)
     }
 
+    /// Base entries carrying name `name_id` with the given kind (ascending
+    /// entry id).
+    #[inline]
+    pub fn kind_entries(&self, name_id: u32, kind: u8) -> &'a [u32] {
+        let stride = self.k_rank.len() / 4;
+        let base = (kind as usize).min(3) * stride;
+        let a = self.k_rank[base + name_id as usize] as usize;
+        let b = self.k_rank[base + name_id as usize + 1] as usize;
+        &self.k_ids[a..b]
+    }
+
     /// Exact (case-sensitive) name lookup via the sorted name table.
     pub fn lookup_name(&self, bytes: &[u8]) -> Option<u32> {
         let mut lo = 0usize;
@@ -343,6 +360,8 @@ pub struct BuiltIndex {
     pub sorted_names: Vec<u32>,
     pub lc_sorted: Vec<u32>,
     pub lc_count: Vec<u64>,
+    pub k_rank: Vec<u32>,
+    pub k_ids: Vec<u32>,
     pub py_arena: Vec<u8>,
     pub py_off: Vec<u32>,
     pub names_blob: Vec<u8>,
@@ -442,6 +461,38 @@ impl BuiltIndex {
         }
 
         stage!("child csr");
+        // Per-kind CSR (entries grouped by kind then name id).
+        let stride = n_names + 1;
+        let mut k_rank = vec![0u32; 4 * stride];
+        for e in &entries {
+            let k = (e.kind as usize).min(3);
+            k_rank[k * stride + e.name as usize + 1] += 1;
+        }
+        {
+            let mut offset = 0u32;
+            for k in 0..4usize {
+                let base = k * stride;
+                for i in 1..=n_names {
+                    k_rank[base + i] += k_rank[base + i - 1];
+                }
+                let cnt = k_rank[base + n_names];
+                for i in 0..=n_names {
+                    k_rank[base + i] += offset;
+                }
+                offset += cnt;
+            }
+        }
+        let mut k_ids = vec![0u32; entries.len()];
+        {
+            let mut cursor = k_rank.clone();
+            for (i, e) in entries.iter().enumerate() {
+                let k = (e.kind as usize).min(3);
+                let slot = &mut cursor[k * stride + e.name as usize];
+                k_ids[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+
         // Name ids sorted by original bytes, for exact lookups.
         let mut sorted_names: Vec<u32> = (0..n_names as u32).collect();
         {
@@ -523,6 +574,8 @@ impl BuiltIndex {
             sorted_names,
             lc_sorted,
             lc_count,
+            k_rank,
+            k_ids,
             py_arena,
             py_off,
             names_blob,
@@ -546,6 +599,8 @@ impl BuiltIndex {
             sorted_names: &self.sorted_names,
             lc_sorted: &self.lc_sorted,
             lc_count: &self.lc_count,
+            k_rank: &self.k_rank,
+            k_ids: &self.k_ids,
             py_arena: &self.py_arena,
             py_off: &self.py_off,
             names_blob: &self.names_blob,
@@ -617,7 +672,7 @@ impl BuiltIndex {
         };
 
         // ---- plan sections in memory-neutral slices ------------------------
-        const TOTAL_SECTIONS: usize = 15 + 2 * G_COUNT as usize;
+        const TOTAL_SECTIONS: usize = 17 + 2 * G_COUNT as usize;
         let mut plan: Vec<SectionPlan> = Vec::with_capacity(TOTAL_SECTIONS);
         let mut cur = align8(TABLE_HEADER + TOTAL_SECTIONS * SECTION_REC);
         let mut add = |id: u32, len: usize| -> usize {
@@ -643,6 +698,8 @@ impl BuiltIndex {
         let off_roots = add(S_ROOTS, roots_blob.len());
         let off_lc_sorted = add(S_LC_SORTED, self.lc_sorted.len() * 4);
         let off_lc_count = add(S_LC_COUNT, self.lc_count.len() * 8);
+        let off_k_rank = add(S_K_RANK, self.k_rank.len() * 4);
+        let off_k_ids = add(S_K_IDS, self.k_ids.len() * 4);
         let _ = off_arena;
         let _ = (off_arena_off, off_entries, off_rank, off_ids);
         let _ = (off_child_rank, off_child_ids, off_sorted, off_py_arena);
@@ -750,6 +807,8 @@ impl BuiltIndex {
             )
         };
         emit(&mut w, &mut pos, off_lc_count, lc_bytes)?;
+        emit(&mut w, &mut pos, off_k_rank, u32_bytes(&self.k_rank))?;
+        emit(&mut w, &mut pos, off_k_ids, u32_bytes(&self.k_ids))?;
 
         let mut emit_gram = |w: &mut BufWriter<std::fs::File>,
                              pos: &mut usize,
@@ -988,6 +1047,8 @@ impl MappedIndex {
                 assert!(b.len() % 8 == 0);
                 unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u64, b.len() / 8) }
             },
+            k_rank: self.u32s(S_K_RANK),
+            k_ids: self.u32s(S_K_IDS),
             py_arena: self.sl(S_PY_ARENA),
             py_off: self.u32s(S_PY_OFF),
             names_blob: self.sl(S_NAMES_BLOB),
@@ -1100,6 +1161,22 @@ impl<'a> LiveIndex<'a> {
     /// Entry by id regardless of tombstones (used to walk parent chains).
     pub fn raw_entry(&self, eid: u32) -> Entry {
         crate::overlay::raw_entry(&self.base, self.ov, eid)
+    }
+
+    /// Live entry count of (name id, kind): base per-kind CSR + overlay delta.
+    #[inline]
+    pub fn live_kind_count(&self, name_id: u32, kind: u8) -> i64 {
+        let base = if name_id < self.ov.base_n_names {
+            self.base.kind_entries(name_id, kind).len() as i64
+        } else {
+            0
+        };
+        base + self
+            .ov
+            .delta_kind
+            .get(&((name_id as u64) << 8 | kind as u64))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Live entry count of a name id: base CSR count + overlay delta.

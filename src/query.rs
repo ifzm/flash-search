@@ -492,17 +492,49 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                 None => resolve_root_children(index, ip),
             };
             if !roots.is_empty() {
-                let mut eids: Vec<u32> = Vec::new();
-                for r in roots {
-                    collect_subtree(index, r, &mut eids);
+                // Streaming top-K over the subtree: `total` counts every live
+                // qualifying entry (requires walking them all), while only the
+                // best `limit` rank keys are kept in a bounded heap.
+                #[derive(Clone, Copy, Eq, PartialEq)]
+                struct Cand {
+                    key: u64,
+                    eid: u32,
                 }
-                res.names_scanned = eids.len() as u64;
-                let mut keys: Vec<(u64, u32)> = Vec::with_capacity(eids.len());
-                for eid in eids {
+                impl Ord for Cand {
+                    // Max-heap ordered worst-first: smaller key, then larger eid.
+                    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+                        o.key.cmp(&self.key).then_with(|| self.eid.cmp(&o.eid))
+                    }
+                }
+                impl PartialOrd for Cand {
+                    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(o))
+                    }
+                }
+                let mut heap: std::collections::BinaryHeap<Cand> =
+                    std::collections::BinaryHeap::with_capacity(limit + 1);
+                let mut total: u64 = 0;
+                let mut visited: u64 = 0;
+                let mut stack: Vec<u32> = Vec::with_capacity(64);
+                for r in &roots {
+                    stack.push(*r);
+                }
+                while let Some(eid) = stack.pop() {
                     let e = match index.entry(eid) {
                         Some(e) => e,
                         None => continue,
                     };
+                    visited += 1;
+                    if e.kind == KIND_DIR {
+                        for &c in index.base.base_children(eid) {
+                            stack.push(c);
+                        }
+                        if let Some(v) = index.ov.children_added.get(&eid) {
+                            for &c in v {
+                                stack.push(c);
+                            }
+                        }
+                    }
                     if let Some(k) = q.kind {
                         if e.kind != k {
                             continue;
@@ -513,21 +545,36 @@ pub fn legacy_search(index: &LiveIndex<'_>, q: &Query, limit: usize) -> SearchRe
                         continue;
                     }
                     let score = score_name(name, q).unwrap_or(0);
-                    keys.push((pack_key(score, name.len(), e.name), eid));
+                    total += 1;
+                    let key = pack_key(score, name.len(), e.name);
+                    let cand = Cand { key, eid };
+                    if heap.len() < limit {
+                        heap.push(cand);
+                    } else if let Some(&worst) = heap.peek() {
+                        if cand > worst {
+                            heap.pop();
+                            heap.push(cand);
+                        }
+                    }
                 }
-                keys.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                res.total = keys.len() as u64;
-                res.names_matched = keys.len() as u64;
-                for (k, eid) in keys.iter().take(limit) {
-                    let e = index.entry(*eid).unwrap();
-                    let id = (*k & 0xFF_FFFF) as u32;
+                res.names_scanned = visited;
+                res.total = total;
+                res.names_matched = total;
+                let mut v: Vec<Cand> = heap.into_vec();
+                v.sort_unstable_by(|a, b| b.key.cmp(&a.key).then_with(|| a.eid.cmp(&b.eid)));
+                for c in v {
+                    let e = match index.entry(c.eid) {
+                        Some(e) => e,
+                        None => continue,
+                    };
+                    let id = (c.key & 0xFF_FFFF) as u32;
                     res.hits.push(Hit {
-                        path: index.path_of(*eid),
+                        path: index.path_of(c.eid),
                         name: index.name_str(id).to_string(),
                         kind: e.kind,
                         size: e.size,
                         mtime: e.mtime,
-                        score: (*k >> 40) as u32,
+                        score: (c.key >> 40) as u32,
                     });
                 }
                 res.took_ns = t0.elapsed().as_nanos();
@@ -1032,17 +1079,29 @@ fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<
         return None;
     }
     let t = &q.terms[0];
-    if t.negate || t.text.is_empty() || !q.exts.is_empty() || q.kind.is_some() || q.in_path.is_some()
-    {
+    if t.negate || t.text.is_empty() || !q.exts.is_empty() || q.in_path.is_some() {
         return None;
     }
     if t.prefix && !t.suffix {
+        if q.kind.is_some() {
+            return None;
+        }
         return Some(search_prefix_term(index, &t.text, limit));
     }
     if t.prefix || t.suffix {
         return None;
     }
-    Some(search_single_term(index, &t.text, limit))
+    if let Some(kind) = q.kind {
+        // Kind filter: the posting path enumerates every candidate, so totals
+        // and hits are exact. (Single-byte terms have no unigram postings and
+        // stay on the legacy path.) Pinyin participates only in unfiltered
+        // single-term queries, matching the legacy engine.
+        if t.text.len() < 2 {
+            return None;
+        }
+        return Some(search_single_term(index, &t.text, limit, Some(kind)));
+    }
+    Some(search_single_term(index, &t.text, limit, None))
 }
 
 
@@ -1050,13 +1109,18 @@ fn search_fast_single(index: &LiveIndex<'_>, q: &Query, limit: usize) -> Option<
 /// accel slot (1..=4 byte frequent grams) or from posting intersection;
 /// pinyin initials come from the second gram index. Ranked by the same packed
 /// key the legacy engine produces, so results are identical.
-fn search_single_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> SearchResult {
+fn search_single_term(
+    index: &LiveIndex<'_>,
+    term: &[u8],
+    limit: usize,
+    kind_only: Option<u8>,
+) -> SearchResult {
     let t0 = Instant::now();
     let mut res = SearchResult::default();
     let tl = term.len();
     let base = index.base;
     let gram = &base.gram;
-    let alpha = term.iter().all(|b| b.is_ascii_lowercase());
+    let alpha = kind_only.is_none() && term.iter().all(|b| b.is_ascii_lowercase());
     let finder = memchr::memmem::Finder::new(term);
 
     let mut keys: Vec<u64> = Vec::with_capacity(512);
@@ -1064,7 +1128,13 @@ fn search_single_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> Searc
     let mut lit_all: Option<Vec<u32>> = None;
 
     // ---- literal matches in the base index -------------------------------
-    let lit_slot = if tl <= 4 { gram.slot_for_term(term) } else { None };
+    // Kind-filtered queries need the complete candidate set, so they never
+    // take the (truncated) accel-slot shortcut.
+    let lit_slot = if kind_only.is_none() && tl <= 4 {
+        gram.slot_for_term(term)
+    } else {
+        None
+    };
     if let Some(slot) = lit_slot {
         lit_total = gram.slot_total(slot) as i64;
         // Accel lists are already grouped by the tier of the first occurrence
@@ -1201,10 +1271,7 @@ fn search_single_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> Searc
             }
         }
     }
-    let adj = delta_adjust(index, term, alpha);
-    res.total = (lit_total + py_total - overlap + adj).max(0) as u64;
-
-    // ---- dedupe by name id (keep the strongest key) and emit hits ---------
+    // dedupe by name id (keep the strongest key)
     keys.sort_unstable_by_key(|&k| key_id(k));
     let mut uniq: Vec<u64> = Vec::with_capacity(keys.len());
     for k in keys {
@@ -1219,6 +1286,20 @@ fn search_single_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> Searc
         uniq.push(k);
     }
     res.names_matched = uniq.len() as u64;
+
+    if let Some(kind) = kind_only {
+        // Complete name set (posting path): per-kind CSR count + overlay delta.
+        let mut tot: i64 = 0;
+        for &k in &uniq {
+            tot += index.live_kind_count(key_id(k), kind);
+        }
+        res.total = tot.max(0) as u64;
+    } else {
+        let adj = delta_adjust(index, term, alpha);
+        res.total = (lit_total + py_total - overlap + adj).max(0) as u64;
+    }
+
+    // ---- emit hits in rank order ------------------------------------------
     uniq.sort_unstable();
     for &k in uniq.iter().rev() {
         if res.hits.len() >= limit {
@@ -1226,19 +1307,62 @@ fn search_single_term(index: &LiveIndex<'_>, term: &[u8], limit: usize) -> Searc
         }
         let id = key_id(k);
         let score = key_score(k);
-        for &eid in index.entries_for_name(id).iter() {
-            if res.hits.len() >= limit {
-                break;
+        match kind_only {
+            Some(kind) => {
+                // base entries of this kind only, then overlay additions
+                for &eid in index.base.kind_entries(id, kind) {
+                    if res.hits.len() >= limit {
+                        break;
+                    }
+                    if let Some(e) = index.entry(eid) {
+                        res.hits.push(Hit {
+                            path: index.path_of(eid),
+                            name: index.name_str(id).to_string(),
+                            kind: e.kind,
+                            size: e.size,
+                            mtime: e.mtime,
+                            score,
+                        });
+                    }
+                }
+                if res.hits.len() < limit {
+                    if let Some(v) = index.ov.extra_entries.get(&id) {
+                        for &eid in v {
+                            if res.hits.len() >= limit {
+                                break;
+                            }
+                            if let Some(e) = index.entry(eid) {
+                                if e.kind == kind {
+                                    res.hits.push(Hit {
+                                        path: index.path_of(eid),
+                                        name: index.name_str(id).to_string(),
+                                        kind: e.kind,
+                                        size: e.size,
+                                        mtime: e.mtime,
+                                        score,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(e) = index.entry(eid) {
-                res.hits.push(Hit {
-                    path: index.path_of(eid),
-                    name: index.name_str(id).to_string(),
-                    kind: e.kind,
-                    size: e.size,
-                    mtime: e.mtime,
-                    score,
-                });
+            None => {
+                for &eid in index.entries_for_name(id).iter() {
+                    if res.hits.len() >= limit {
+                        break;
+                    }
+                    if let Some(e) = index.entry(eid) {
+                        res.hits.push(Hit {
+                            path: index.path_of(eid),
+                            name: index.name_str(id).to_string(),
+                            kind: e.kind,
+                            size: e.size,
+                            mtime: e.mtime,
+                            score,
+                        });
+                    }
+                }
             }
         }
     }

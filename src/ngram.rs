@@ -182,48 +182,38 @@ fn grams_of(bytes: &[u8], n: usize, tmp: &mut Vec<u64>, out: &mut Vec<(u32, u8)>
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct HeapCand {
-    len: u32,
-    id: u32,
-}
-impl Ord for HeapCand {
-    /// Max-heap ordered so the *worst* candidate sits on top: longest name,
-    /// and for equal length the smaller id (ids are ranked descending).
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.len
-            .cmp(&other.len)
-            .then_with(|| other.id.cmp(&self.id))
-    }
-}
-impl PartialOrd for HeapCand {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+/// Packed accel candidate key: `(len << 24) | (0xFF_FFFF - id)`.
+/// Ascending key == better candidate (shorter name first, then higher id),
+/// which matches the packed rank key order. `BinaryHeap<u32>` is a max-heap,
+/// so its top is the *worst* survivor — exactly what the bounded top-K needs,
+/// and no custom comparator is involved.
+#[inline]
+fn accel_key(len: u32, id: u32) -> u32 {
+    (len.min(255) << 24) | (0x00FF_FFFF - (id & 0x00FF_FFFF))
 }
 
 #[inline]
-fn is_better(a: HeapCand, b: HeapCand) -> bool {
-    a.len < b.len || (a.len == b.len && a.id > b.id)
+fn accel_id(key: u32) -> u32 {
+    0x00FF_FFFF - (key & 0x00FF_FFFF)
 }
 
 struct SlotAcc {
     total: u64,
     overlap: u64,
-    heaps: [BinaryHeap<HeapCand>; 3],
+    heaps: [BinaryHeap<u32>; 3],
 }
 
 #[inline]
-fn accel_push(slot: &mut SlotAcc, tier: u8, id: u32, key: u32, total_add: u64) {
+fn accel_push(slot: &mut SlotAcc, tier: u8, id: u32, len: u32, total_add: u64) {
     slot.total += total_add;
     let hp = &mut slot.heaps[(tier as usize).min(2)];
-    let c = HeapCand { len: key, id };
+    let key = accel_key(len, id);
     if hp.len() < ACCEL_K {
-        hp.push(c);
+        hp.push(key);
     } else if let Some(&worst) = hp.peek() {
-        if is_better(c, worst) {
+        if key < worst {
             hp.pop();
-            hp.push(c);
+            hp.push(key);
         }
     }
 }
@@ -275,10 +265,42 @@ pub struct GramData {
     pub ext_data: Vec<u8>,
 }
 
+struct LocalPass2 {
+    bi_buf: Vec<Vec<u8>>,
+    bi_first: Vec<u32>,
+    bi_last: Vec<u32>,
+    tri_buf: FxMap<u32, Vec<u8>>,
+    tri_fl: FxMap<u32, (u32, u32)>,
+    quad_buf: FxMap<u32, Vec<u8>>,
+    quad_fl: FxMap<u32, (u32, u32)>,
+    slots: Vec<SlotAcc>,
+    ext_map: FxMap<Vec<u8>, u32>,
+    ext_lists: Vec<Vec<u32>>,
+}
+
+#[inline]
+fn varint_len(mut v: u32) -> usize {
+    let mut n = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn name_of<'a>(arena: &'a [u8], off: &[u32], i: usize) -> &'a [u8] {
+    &arena[off[i] as usize..off[i + 1] as usize - 1]
+}
+
 /// Build the n-gram sections from a NUL-separated lowercased blob (names or
 /// pinyin initials) plus the CSR entry counts. For pinyin (`ByIdDesc`, with
 /// `overlap_src` = the literal name arena) the slot `overlap` counters are
 /// filled in as well.
+///
+/// Both counting and the posting/accel fill run in parallel over contiguous
+/// name chunks; per-chunk posting lists are delta-encoded from 0 and stitched
+/// together by rewriting just their first varint.
 pub fn build(
     arena: &[u8],
     arena_off: &[u32],
@@ -299,53 +321,100 @@ pub fn build(
         };
     }
     let n_names = arena_off.len() - 1;
-    let name = |i: usize| -> &[u8] {
-        let a = arena_off[i] as usize;
-        let b = arena_off[i + 1] as usize;
-        &arena[a..b - 1]
+    let threads = if n_names >= 50_000 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    } else {
+        1
     };
-    let name_len = |i: usize| -> u32 { arena_off[i + 1] - arena_off[i] - 1 };
-    let base_count = |i: usize| -> u64 { (rank[i + 1] - rank[i]) as u64 };
+    let chunk_sz = (n_names + threads - 1) / threads;
 
-    // ---- pass 1: counts ---------------------------------------------------
+    // ---- pass 1 (parallel): byte / bigram / trigram counts ----------------
+    let p1: Vec<(Vec<u32>, Vec<u32>, FxMap<u32, u32>)> = std::thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let lo = t * chunk_sz;
+            let hi = (lo + chunk_sz).min(n_names);
+            hs.push(sc.spawn(move || {
+                let mut byte_count = vec![0u32; 256];
+                let mut bi_count = vec![0u32; 65536];
+                let mut tri_count: FxMap<u32, u32> = FxMap::default();
+                let mut tmp: Vec<u64> = Vec::with_capacity(512);
+                let mut g: Vec<(u32, u8)> = Vec::with_capacity(64);
+                for i in lo..hi {
+                    let bytes = name_of(arena, arena_off, i);
+                    grams_of(bytes, 1, &mut tmp, &mut g);
+                    for &(k, _) in &g {
+                        byte_count[(k & 0xFF) as usize] += 1;
+                    }
+                    grams_of(bytes, 2, &mut tmp, &mut g);
+                    for &(k, _) in &g {
+                        bi_count[(k & 0xFFFF) as usize] += 1;
+                    }
+                    grams_of(bytes, 3, &mut tmp, &mut g);
+                    for &(k, _) in &g {
+                        *tri_count.entry(k).or_insert(0) += 1;
+                    }
+                }
+                (byte_count, bi_count, tri_count)
+            }));
+        }
+        hs.into_iter().map(|h| h.join().expect("ngram pass1")).collect()
+    });
     let mut byte_count = [0u32; 256];
     let mut bi_count = vec![0u32; 65536];
     let mut tri_count: FxMap<u32, u32> = FxMap::default();
-    let mut quad_count: FxMap<u32, u32> = FxMap::default();
-
-    let mut tmp: Vec<u64> = Vec::with_capacity(512);
-    let mut g: Vec<(u32, u8)> = Vec::with_capacity(64);
-    for i in 0..n_names {
-        let bytes = name(i);
-        grams_of(bytes, 1, &mut tmp, &mut g);
-        for &(k, _) in &g {
-            byte_count[(k & 0xFF) as usize] += 1;
+    for (bc, bic, tc) in p1 {
+        for i in 0..256 {
+            byte_count[i] += bc[i];
         }
-        grams_of(bytes, 2, &mut tmp, &mut g);
-        for &(k, _) in &g {
-            bi_count[(k & 0xFFFF) as usize] += 1;
+        for i in 0..65536 {
+            bi_count[i] += bic[i];
         }
-        grams_of(bytes, 3, &mut tmp, &mut g);
-        for &(k, _) in &g {
-            *tri_count.entry(k).or_insert(0) += 1;
+        for (k, v) in tc {
+            *tri_count.entry(k).or_insert(0) += v;
         }
     }
     stage!("pass1");
+
     // 4-gram counts need the complete trigram counts, so a second sweep.
-    for i in 0..n_names {
-        grams_of(name(i), 4, &mut tmp, &mut g);
-        for &(k, _) in &g {
-            let hi = (k >> 8) & 0xFF_FFFF;
-            let lo = k & 0xFF_FFFF;
-            let ok = tri_count.get(&hi).copied().unwrap_or(0) >= QUAD_MIN_TRI_COUNT
-                && tri_count.get(&lo).copied().unwrap_or(0) >= QUAD_MIN_TRI_COUNT;
-            if ok {
-                *quad_count.entry(k).or_insert(0) += 1;
-            }
+    let p1b: Vec<FxMap<u32, u32>> = std::thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(threads);
+        let tri = &tri_count;
+        for t in 0..threads {
+            let lo = t * chunk_sz;
+            let hi = (lo + chunk_sz).min(n_names);
+            hs.push(sc.spawn(move || {
+                let mut quad_count: FxMap<u32, u32> = FxMap::default();
+                let mut tmp: Vec<u64> = Vec::with_capacity(512);
+                let mut g: Vec<(u32, u8)> = Vec::with_capacity(64);
+                for i in lo..hi {
+                    grams_of(name_of(arena, arena_off, i), 4, &mut tmp, &mut g);
+                    for &(k, _) in &g {
+                        let hi3 = (k >> 8) & 0xFF_FFFF;
+                        let lo3 = k & 0xFF_FFFF;
+                        if tri.get(&hi3).copied().unwrap_or(0) >= QUAD_MIN_TRI_COUNT
+                            && tri.get(&lo3).copied().unwrap_or(0) >= QUAD_MIN_TRI_COUNT
+                        {
+                            *quad_count.entry(k).or_insert(0) += 1;
+                        }
+                    }
+                }
+                quad_count
+            }));
+        }
+        hs.into_iter().map(|h| h.join().expect("ngram pass1b")).collect()
+    });
+    let mut quad_count: FxMap<u32, u32> = FxMap::default();
+    for m in p1b {
+        for (k, v) in m {
+            *quad_count.entry(k).or_insert(0) += v;
         }
     }
-
     stage!("pass1-quad");
+
     // ---- choose accel keys ------------------------------------------------
     let byte_keys: Vec<u32> = (0..256u32).filter(|&b| byte_count[b as usize] > 0).collect();
 
@@ -374,7 +443,7 @@ pub fn build(
     let mut quad_slot_map: FxMap<u32, u32> = FxMap::default();
     let mut n_slots = 0u32;
     for &b in &byte_keys {
-        byte_slot[b as usize] = n_slots + 1; // slot index + 1 (0 = none)
+        byte_slot[b as usize] = n_slots + 1;
         n_slots += 1;
     }
     for &k in &bi_accel {
@@ -389,175 +458,300 @@ pub fn build(
         quad_slot_map.insert(k, n_slots);
         n_slots += 1;
     }
+    let n_slots_us = n_slots as usize;
 
-    stage!("choose");
-    // ---- pass 2: postings + accel lists -----------------------------------
-    let mut bi_buf: Vec<Vec<u8>> = vec![Vec::new(); 65536];
-    let mut tri_buf: FxMap<u32, Vec<u8>> = FxMap::default();
-    for &k in tri_count.keys() {
-        tri_buf.insert(k, Vec::new());
-    }
-    let mut slots: Vec<SlotAcc> = (0..n_slots as usize)
-        .map(|_| SlotAcc {
-            total: 0,
-            overlap: 0,
-            heaps: [BinaryHeap::new(), BinaryHeap::new(), BinaryHeap::new()],
-        })
-        .collect();
+    // ---- pass 2 (parallel): postings + accel heaps ------------------------
+    let locals: Vec<LocalPass2> = std::thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(threads);
+        let byte_slot_r = &byte_slot;
+        let bi_slot_r = &bi_slot;
+        let tri_slot_r = &tri_slot_map;
+        let quad_slot_r = &quad_slot_map;
+        let ov = overlap_src;
+        for t in 0..threads {
+            let lo = t * chunk_sz;
+            let hi = (lo + chunk_sz).min(n_names);
+            hs.push(sc.spawn(move || {
+                let mut l = LocalPass2 {
+                    bi_buf: vec![Vec::new(); 65536],
+                    bi_first: vec![u32::MAX; 65536],
+                    bi_last: vec![0u32; 65536],
+                    tri_buf: FxMap::default(),
+                    tri_fl: FxMap::default(),
+                    quad_buf: FxMap::default(),
+                    quad_fl: FxMap::default(),
+                    slots: (0..n_slots_us)
+                        .map(|_| SlotAcc {
+                            total: 0,
+                            overlap: 0,
+                            heaps: [BinaryHeap::new(), BinaryHeap::new(), BinaryHeap::new()],
+                        })
+                        .collect(),
+                    ext_map: FxMap::default(),
+                    ext_lists: Vec::new(),
+                };
+                let mut tmp: Vec<u64> = Vec::with_capacity(512);
+                let mut g: Vec<(u32, u8)> = Vec::with_capacity(64);
+                for i in lo..hi {
+                    let bytes = name_of(arena, arena_off, i);
+                    let id = i as u32;
+                    let len = arena_off[i + 1] - arena_off[i] - 1;
+                    let bc = (rank[i + 1] - rank[i]) as u64;
+                    let key_len = match mode {
+                        RankMode::ByNameLen => len,
+                        RankMode::ByIdDesc => 0,
+                    };
+                    let literal_name: &[u8] = match ov {
+                        Some((oa, oo)) => &oa[oo[i] as usize..oo[i + 1] as usize - 1],
+                        None => &[],
+                    };
 
-    let mut bi_prev = vec![0u32; 65536];
-    let mut bi_started = vec![false; 65536];
-    let mut tri_prev: FxMap<u32, u32> = FxMap::default();
-    // Frequent 4-grams also keep full postings: they make the intersection for
-    // longer terms near-exact (one 4-gram list instead of two trigram lists).
-    let mut ext_lists: HashMap<Vec<u8>, Vec<u32>, BuildHasherDefault<FxHasher>> = HashMap::default();
-    let mut quad_buf: FxMap<u32, Vec<u8>> = FxMap::default();
-    let mut quad_prev: FxMap<u32, u32> = FxMap::default();
-    for &k in quad_slot_map.keys() {
-        quad_buf.insert(k, Vec::new());
-    }
-
-    for i in 0..n_names {
-        let bytes = name(i);
-        let id = i as u32;
-        let len = name_len(i);
-        let bc = base_count(i);
-
-        let key_len = match mode {
-            RankMode::ByNameLen => len,
-            RankMode::ByIdDesc => 0,
-        };
-        // Literal name bytes for the overlap counters (pinyin build only).
-        let literal_name: &[u8] = match overlap_src {
-            Some((oa, oo)) => &oa[oo[i] as usize..oo[i + 1] as usize - 1],
-            None => &[],
-        };
-
-        grams_of(bytes, 1, &mut tmp, &mut g);
-        for &(k, tier) in &g {
-            let s = byte_slot[(k & 0xFF) as usize];
-            if s != 0 {
-                let slot = &mut slots[(s - 1) as usize];
-                accel_push(slot, tier, id, key_len, bc);
-                if overlap_src.is_some() && contains_sub(literal_name, &[(k & 0xFF) as u8]) {
-                    slot.overlap += bc;
+                    grams_of(bytes, 1, &mut tmp, &mut g);
+                    for &(k, tier) in &g {
+                        let s = byte_slot_r[(k & 0xFF) as usize];
+                        if s != 0 {
+                            let slot = &mut l.slots[(s - 1) as usize];
+                            accel_push(slot, tier, id, key_len, bc);
+                            if ov.is_some() && contains_sub(literal_name, &[(k & 0xFF) as u8]) {
+                                slot.overlap += bc;
+                            }
+                        }
+                    }
+                    grams_of(bytes, 2, &mut tmp, &mut g);
+                    for &(k, tier) in &g {
+                        let kk = (k & 0xFFFF) as usize;
+                        let s = bi_slot_r[kk];
+                        if s != 0 {
+                            let slot = &mut l.slots[(s - 1) as usize];
+                            accel_push(slot, tier, id, key_len, bc);
+                            if ov.is_some()
+                                && contains_sub(literal_name, &[(kk >> 8) as u8, kk as u8])
+                            {
+                                slot.overlap += bc;
+                            }
+                        }
+                        let prev = if l.bi_first[kk] == u32::MAX { 0 } else { l.bi_last[kk] };
+                        put_varint(&mut l.bi_buf[kk], id - prev);
+                        if l.bi_first[kk] == u32::MAX {
+                            l.bi_first[kk] = id;
+                        }
+                        l.bi_last[kk] = id;
+                    }
+                    grams_of(bytes, 3, &mut tmp, &mut g);
+                    for &(k, tier) in &g {
+                        if let Some(&s) = tri_slot_r.get(&k) {
+                            let slot = &mut l.slots[s as usize];
+                            accel_push(slot, tier, id, key_len, bc);
+                            if ov.is_some()
+                                && contains_sub(
+                                    literal_name,
+                                    &[(k >> 16) as u8, (k >> 8) as u8, k as u8],
+                                )
+                            {
+                                slot.overlap += bc;
+                            }
+                        }
+                        let prev = l.tri_fl.get(&k).map(|&(_, last)| last).unwrap_or(0);
+                        put_varint(l.tri_buf.entry(k).or_default(), id - prev);
+                        match l.tri_fl.get_mut(&k) {
+                            Some(e) => e.1 = id,
+                            None => {
+                                l.tri_fl.insert(k, (id, id));
+                            }
+                        }
+                    }
+                    grams_of(bytes, 4, &mut tmp, &mut g);
+                    for &(k, tier) in &g {
+                        if let Some(&s) = quad_slot_r.get(&k) {
+                            let slot = &mut l.slots[s as usize];
+                            accel_push(slot, tier, id, key_len, bc);
+                            if ov.is_some()
+                                && contains_sub(
+                                    literal_name,
+                                    &[(k >> 24) as u8, (k >> 16) as u8, (k >> 8) as u8, k as u8],
+                                )
+                            {
+                                slot.overlap += bc;
+                            }
+                            let prev = l.quad_fl.get(&k).map(|&(_, last)| last).unwrap_or(0);
+                            put_varint(l.quad_buf.entry(k).or_default(), id - prev);
+                            match l.quad_fl.get_mut(&k) {
+                                Some(e) => e.1 = id,
+                                None => {
+                                    l.quad_fl.insert(k, (id, id));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ext) = ext_of(bytes) {
+                        match l.ext_map.get(ext) {
+                            Some(&li) => l.ext_lists[li as usize].push(id),
+                            None => {
+                                let li = l.ext_lists.len() as u32;
+                                l.ext_lists.push(vec![id]);
+                                l.ext_map.insert(ext.to_vec(), li);
+                            }
+                        }
+                    }
                 }
-            }
+                l
+            }));
         }
-        grams_of(bytes, 2, &mut tmp, &mut g);
-        for &(k, tier) in &g {
-            let kk = (k & 0xFFFF) as usize;
-            let s = bi_slot[kk];
-            if s != 0 {
-                let slot = &mut slots[(s - 1) as usize];
-                accel_push(slot, tier, id, key_len, bc);
-                if overlap_src.is_some() && contains_sub(literal_name, &[(kk >> 8) as u8, kk as u8]) {
-                    slot.overlap += bc;
-                }
-            }
-            let prev = if bi_started[kk] { bi_prev[kk] } else { 0 };
-            put_varint(&mut bi_buf[kk], id - prev);
-            bi_started[kk] = true;
-            bi_prev[kk] = id;
-        }
-        grams_of(bytes, 3, &mut tmp, &mut g);
-        for &(k, tier) in &g {
-            if let Some(&s) = tri_slot_map.get(&k) {
-                let slot = &mut slots[s as usize];
-                accel_push(slot, tier, id, key_len, bc);
-                if overlap_src.is_some()
-                    && contains_sub(
-                        literal_name,
-                        &[(k >> 16) as u8, (k >> 8) as u8, k as u8],
-                    )
-                {
-                    slot.overlap += bc;
-                }
-            }
-            if let Some(buf) = tri_buf.get_mut(&k) {
-                let prev = tri_prev.get(&k).copied().unwrap_or(0);
-                put_varint(buf, id - prev);
-                tri_prev.insert(k, id);
-            }
-        }
-        grams_of(bytes, 4, &mut tmp, &mut g);
-        for &(k, tier) in &g {
-            if let Some(&s) = quad_slot_map.get(&k) {
-                let slot = &mut slots[s as usize];
-                accel_push(slot, tier, id, key_len, bc);
-                if overlap_src.is_some()
-                    && contains_sub(
-                        literal_name,
-                        &[(k >> 24) as u8, (k >> 16) as u8, (k >> 8) as u8, k as u8],
-                    )
-                {
-                    slot.overlap += bc;
-                }
-                if let Some(buf) = quad_buf.get_mut(&k) {
-                    let prev = quad_prev.get(&k).copied().unwrap_or(0);
-                    put_varint(buf, id - prev);
-                    quad_prev.insert(k, id);
-                }
-            }
-        }
-        if let Some(ext) = ext_of(bytes) {
-            ext_lists.entry(ext.to_vec()).or_default().push(id);
-        }
-    }
-
+        hs.into_iter().map(|h| h.join().expect("ngram pass2")).collect()
+    });
     stage!("pass2");
-    // ---- finalize accel slots --------------------------------------------
-    let mut accel: Vec<u8> = Vec::with_capacity(n_slots as usize * SLOT_SIZE);
-    for s in &mut slots {
-        accel.extend_from_slice(&s.total.to_le_bytes());
-        accel.extend_from_slice(&s.overlap.to_le_bytes());
+
+    // ---- merge accel slots ------------------------------------------------
+    let mut slots_totals: Vec<u64> = vec![0; n_slots_us];
+    let mut slots_overlap: Vec<u64> = vec![0; n_slots_us];
+    for l in &locals {
+        for s in 0..n_slots_us {
+            slots_totals[s] += l.slots[s].total;
+            slots_overlap[s] += l.slots[s].overlap;
+        }
+    }
+    let mut accel: Vec<u8> = Vec::with_capacity(n_slots_us * SLOT_SIZE);
+    for s in 0..n_slots_us {
+        accel.extend_from_slice(&slots_totals[s].to_le_bytes());
+        accel.extend_from_slice(&slots_overlap[s].to_le_bytes());
         for tier in 0..3 {
-            let mut cands: Vec<HeapCand> = std::mem::take(&mut s.heaps[tier]).into_vec();
-            cands.sort_unstable_by(|a, b| a.len.cmp(&b.len).then_with(|| b.id.cmp(&a.id)));
+            let mut hp: BinaryHeap<u32> = BinaryHeap::with_capacity(ACCEL_K + 8);
+            for l in &locals {
+                // heaps hold at most ACCEL_K keys each; re-pack into global top-K
+                for &key in l.slots[s].heaps[tier].iter() {
+                    if hp.len() < ACCEL_K {
+                        hp.push(key);
+                    } else if let Some(&worst) = hp.peek() {
+                        if key < worst {
+                            hp.pop();
+                            hp.push(key);
+                        }
+                    }
+                }
+            }
+            let cands = hp.into_sorted_vec();
             for j in 0..ACCEL_K {
-                let v = if j < cands.len() { cands[j].id } else { u32::MAX };
+                let v = if j < cands.len() {
+                    accel_id(cands[j])
+                } else {
+                    u32::MAX
+                };
                 accel.extend_from_slice(&v.to_le_bytes());
             }
         }
     }
-
     stage!("accel-fin");
-    // ---- finalize postings ------------------------------------------------
+
+    // ---- merge postings (first varint rewritten per chunk) ----------------
+    let mut locals = locals;
     let mut gram_off: Vec<u32> = Vec::with_capacity(65537);
     let mut gram_data: Vec<u8> = Vec::new();
     gram_off.push(0);
-    for buf in &bi_buf {
-        gram_data.extend_from_slice(buf);
+    for kk in 0..65536 {
+        let mut prev = 0u32;
+        for l in locals.iter_mut() {
+            let first = l.bi_first[kk];
+            if first == u32::MAX {
+                continue;
+            }
+            let chunk = &l.bi_buf[kk];
+            let skip = varint_len(first);
+            put_varint(&mut gram_data, first - prev);
+            gram_data.extend_from_slice(&chunk[skip..]);
+            prev = l.bi_last[kk];
+            l.bi_buf[kk] = Vec::new();
+        }
         gram_off.push(gram_data.len() as u32);
     }
-    drop(bi_buf);
 
-    let mut tri_keys: Vec<u32> = tri_buf.keys().copied().collect();
+    let mut tri_keys: Vec<u32> = Vec::new();
+    for l in locals.iter() {
+        tri_keys.extend(l.tri_buf.keys().copied());
+    }
     tri_keys.sort_unstable();
+    tri_keys.dedup();
     let mut tri_off: Vec<u32> = Vec::with_capacity(tri_keys.len() + 1);
     tri_off.push(gram_data.len() as u32);
     for k in &tri_keys {
-        if let Some(buf) = tri_buf.remove(k) {
-            gram_data.extend_from_slice(&buf);
+        let mut prev = 0u32;
+        for l in locals.iter_mut() {
+            if let Some(chunk) = l.tri_buf.remove(k) {
+                let (first, last) = l.tri_fl.remove(k).unwrap_or((0, 0));
+                let skip = varint_len(first);
+                put_varint(&mut gram_data, first - prev);
+                gram_data.extend_from_slice(&chunk[skip..]);
+                prev = last;
+            }
         }
         tri_off.push(gram_data.len() as u32);
     }
-    drop(tri_buf);
-    drop(tri_count);
-    drop(quad_count);
+    for l in locals.iter_mut() {
+        l.tri_buf = FxMap::default();
+    }
 
-    let mut quad_keys: Vec<u32> = quad_buf.keys().copied().collect();
+    let mut quad_keys: Vec<u32> = Vec::new();
+    for l in locals.iter() {
+        quad_keys.extend(l.quad_buf.keys().copied());
+    }
     quad_keys.sort_unstable();
+    quad_keys.dedup();
     let mut quad_off: Vec<u32> = Vec::with_capacity(quad_keys.len() + 1);
     quad_off.push(gram_data.len() as u32);
     for k in &quad_keys {
-        if let Some(buf) = quad_buf.remove(k) {
-            gram_data.extend_from_slice(&buf);
+        let mut prev = 0u32;
+        for l in locals.iter_mut() {
+            if let Some(chunk) = l.quad_buf.remove(k) {
+                let (first, last) = l.quad_fl.remove(k).unwrap_or((0, 0));
+                let skip = varint_len(first);
+                put_varint(&mut gram_data, first - prev);
+                gram_data.extend_from_slice(&chunk[skip..]);
+                prev = last;
+            }
         }
         quad_off.push(gram_data.len() as u32);
     }
-    drop(quad_buf);
-    drop(quad_prev);
+    for l in locals.iter_mut() {
+        l.quad_buf = FxMap::default();
+    }
+    stage!("postings-fin");
+
+    // ---- merge extensions -------------------------------------------------
+    let mut ext_map: FxMap<Vec<u8>, u32> = FxMap::default();
+    let mut ext_lists: Vec<Vec<u32>> = Vec::new();
+    for l in locals.iter_mut() {
+        let em = std::mem::take(&mut l.ext_map);
+        let mut el = std::mem::take(&mut l.ext_lists);
+        for (ext, li) in em {
+            match ext_map.get(&ext) {
+                Some(&gi) => ext_lists[gi as usize].extend_from_slice(&el[li as usize]),
+                None => {
+                    let gi = ext_lists.len() as u32;
+                    ext_lists.push(std::mem::take(&mut el[li as usize]));
+                    ext_map.insert(ext, gi);
+                }
+            }
+        }
+    }
+    drop(locals);
+
+    let mut ext_pairs: Vec<(Vec<u8>, u32)> = ext_map.into_iter().collect();
+    ext_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut ext_keys: Vec<u8> = Vec::new();
+    let mut ext_key_off: Vec<u32> = Vec::with_capacity(ext_pairs.len() + 1);
+    let mut ext_off: Vec<u32> = Vec::with_capacity(ext_pairs.len() + 1);
+    let mut ext_data: Vec<u8> = Vec::new();
+    for (k, li) in &ext_pairs {
+        ext_key_off.push(ext_keys.len() as u32);
+        ext_keys.extend_from_slice(k);
+        ext_off.push(ext_data.len() as u32);
+        let mut prev = 0u32;
+        for &id in &ext_lists[*li as usize] {
+            put_varint(&mut ext_data, id - prev);
+            prev = id;
+        }
+    }
+    ext_key_off.push(ext_keys.len() as u32);
+    ext_off.push(ext_data.len() as u32);
 
     let mut tri_slot_keys: Vec<u32> = tri_slot_map.keys().copied().collect();
     tri_slot_keys.sort_unstable();
@@ -566,29 +760,8 @@ pub fn build(
     quad_slot_keys.sort_unstable();
     let quad_slot: Vec<u32> = quad_slot_keys.iter().map(|k| quad_slot_map[k]).collect();
 
-    // ---- extension postings ----------------------------------------------
-    let mut ext_keys_vec: Vec<Vec<u8>> = ext_lists.keys().cloned().collect();
-    ext_keys_vec.sort();
-    let mut ext_keys: Vec<u8> = Vec::new();
-    let mut ext_key_off: Vec<u32> = Vec::with_capacity(ext_keys_vec.len() + 1);
-    let mut ext_off: Vec<u32> = Vec::with_capacity(ext_keys_vec.len() + 1);
-    let mut ext_data: Vec<u8> = Vec::new();
-    for k in &ext_keys_vec {
-        ext_key_off.push(ext_keys.len() as u32);
-        ext_keys.extend_from_slice(k);
-        ext_off.push(ext_data.len() as u32);
-        let mut prev = 0u32;
-        for &id in &ext_lists[k] {
-            put_varint(&mut ext_data, id - prev);
-            prev = id;
-        }
-    }
-    ext_key_off.push(ext_keys.len() as u32);
-    ext_off.push(ext_data.len() as u32);
-
-    stage!("postings-fin");
     if timing {
-        eprintln!("[ngram] total {:.2}s", t0.elapsed().as_secs_f64());
+        eprintln!("[ngram] total {:.2}s (threads={})", t0.elapsed().as_secs_f64(), threads);
     }
     GramData {
         gram_off,

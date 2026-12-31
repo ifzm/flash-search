@@ -17,17 +17,20 @@ macOS 上的 Everything：自建全盘文件名索引（`getattrlistbulk` 并行
 | `ext:pdf` | 15ms | **0.071ms** | ~210× |
 | `照片 2024`（多词） | 1.4ms | **0.005ms** | ~280× |
 | `!test readme` | 2.1ms | **0.128ms** | ~16× |
-| `config`（6530 个真实匹配名） | 2.3ms | **0.45ms** | ~5× |
-| `type:dir readme` | 2.8ms | **0.70ms** | ~4× |
-| **全部 25 类查询 × 5 轮** | p50 2.41ms / p95 5.96ms | **p50 0.071ms / p95 0.46ms** | **34× / 13×** |
+| `config`（6530 个真实匹配名） | 2.3ms | **0.52ms** | ~4.5× |
+| `type:dir readme` / `type:file readme` | 2.8ms | **0.13ms / 0.13ms** | ~22× |
+| `type:dir config` / `type:dir per` | — | **0.60ms / 1.19ms** | — |
+| `in:~/Downloads`（子树 2355 条） | 0.21ms | **0.062ms** | 3.4× |
+| `in:/`（2.89M 条全盘枚举） | 167ms | **45ms** | 3.7× |
+| **全部查询（96 次采样）** | p50 2.41ms / p95 5.96ms | **p50 0.12ms / p95 1.68ms**（不含 in:/；单关键词 25 类 p50 0.071ms） | **20× / 3.5×** |
 
-端到端（keep-alive HTTP 回环，含请求解析、JSON、线程唤醒）：`sjbg` 40µs、`截图` 53µs、`re` 61µs、`readme` 125µs、`ext:pdf` 87µs、`config` 345µs。
+端到端（keep-alive HTTP 回环，含请求解析、JSON、线程唤醒）：`re` 58µs、`截图` 58µs、`r` 66µs、`readme` 118µs、`ext:pdf` 86µs、`in:~/Downloads` 88µs、`type:dir readme` 135µs、`config` 333µs、`type:dir config` 429µs。
 
-其它：冷启动 24ms 到首个答案（endpoint 14ms）；启动后 RSS 11MB（mmap 惰性），一两百次查询后 90MB；FSEvents 增量可见 0.12s；后台重建 21.7s 期间查询 p50 0.12ms 不中断；索引 330MB（v7 分区表）；二进制 1.2MB。
+其它：冷启动 24ms 到首个答案（endpoint 14ms）；启动后 RSS 11MB（mmap 惰性），热身后峰值 ~90–150MB；FSEvents 增量可见 0.12s；后台重建 15–16s（爬取 12.5s + 多线程 n-gram 构建 2.6s）期间查询 p50 0.12ms 不中断，峰值 RSS ~790MB；索引 357MB（v8 分区表）；二进制 1.2MB。
 
-**为什么不是全部 100×**：`config` 这类查询有 6530 个真实匹配名、`type:dir` 走遗留过滤器路径，成本与真实匹配数成正比（要逐名验证/打分）；`in:~/Downloads`（0.2ms）要枚举子树排序。绝大多数单关键词查询已在 10–120µs 量级，剩余时间主要在 HTTP/uTools 侧。
+**为什么不是全部 100×**：`config` 这类查询有 6530 个真实匹配名，必须逐名验证子串并打分（内存访问下限）；`type:dir per`（2 字节高频词 + 类型过滤）为保总数精确放弃截断加速槽改走完整倒排（1.2ms）；`in:/` 要遍历 2.89M 条条目才能给出精确总数（45ms，已无排序/大分配）。绝大多数单关键词查询已在 10–120µs 量级，剩余时间主要在 HTTP/uTools 侧。
 
-## 引擎结构（v7 分区表索引）
+## 引擎结构（v8 分区表索引）
 
 ```
 header 128B + section table（每节 8 字节对齐）
@@ -39,6 +42,7 @@ RANK/IDS               名字 CSR（entries_for_name）
 CHILD_RANK/CHILD_IDS   父目录 CSR（目录 diff / in: 子树枚举）
 SORTED_NAMES           原大小写排序（精确查找）
 LC_SORTED/LC_COUNT     小写排序 + 条目数前缀和（^前缀 区间 O(log n)）
+K_RANK/K_IDS           按 (kind, name) 分组的条目 CSR（type: 过滤 O(1) 计数/只扫目标类型）
 GRAM_*                 名字的 1..4 字节 n-gram 倒排 + 高频 gram 加速槽
 PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 ```
@@ -49,18 +53,19 @@ PY_GRAM_*              拼音首字母的同一套 n-gram 索引
 2. **倒排相交**（其余 ≥2 字节）：取词内 4-gram 倒排（若已为高频四元组存储），否则退化为三元组对；最小列表起步交叉求交，候选再验证一次子串。
 3. **前缀**（`^pre`）：`LC_SORTED` 上二分出区间，`LC_COUNT` 前缀和直接得总数。
 4. **拼音**：纯 ASCII 小写字母词同时查 `PY_GRAM`（结构与名字索引相同，按 id 降序排名）；两路候选按旧引擎的打包排序键合并去重，拼音槽另存「字面∩拼音」重叠计数保证 union 总数精确。
-5. **Overlay 增量**：新名字不在 base 索引里，走 overlay 自己的 arena/py arena 扫描补齐；`Overlay.delta`（按名字 id 的 live 计数增减）让总数始终等于「live 条目数」。
-6. 其余（多词、否定、`type:`/`ext:` 组合、后缀等）走遗留通用路径，但锚点词也改用倒排取候选；`ext:` 纯过滤走扩展名倒排。
+5. **Overlay 增量**：新名字不在 base 索引里，走 overlay 自己的 arena/py arena 扫描补齐；`Overlay.delta`（按名字 id 的 live 计数增减）与 `delta_kind`（按名字+类型）让总数始终等于「live 条目数」。
+6. **`type:` 过滤**：单关键词且 ≥2 字节时走完整倒排（不截断），总数用 `K_RANK` 的 (kind,name) CSR + `delta_kind` O(1) 累加，命中只遍历目标类型的条目。
+7. 其余（多词、否定、组合过滤、后缀等）走遗留通用路径，但锚点词也改用倒排取候选；`ext:` 纯过滤走扩展名倒排；`in:` 无词查询用流式 Top-K（有界堆，内存 O(limit)，总数照常精确）。
 
-分层依据：`SORTED_NAMES`/`LC_SORTED` 给前缀与精确；n-gram 给子串/词首；加速槽把最热的短词（也是旧引擎最慢的一类）变成预计算答案。所有加速槽的排名排序键与旧引擎逐位一致（`score, 调整后长度, id`），`me diffquery` 对拍 1350 项（含 overlay 增删改）全部零差异。
+分层依据：`SORTED_NAMES`/`LC_SORTED` 给前缀与精确；n-gram 给子串/词首；加速槽把最热的短词（也是旧引擎最慢的一类）变成预计算答案。所有加速槽的排名排序键与旧引擎逐位一致（`score, 调整后长度, id`），`me diffquery` 对拍 1182 项（含 overlay 增删改）全部零差异。
 
 ## 状态
 
 | 能力 | 状态 |
 |---|---|
 | 并行爬取（`getattrlistbulk`、fd 传递 `openat`） | ✅ 2.89M 条 ~12.5s（syscall/IO 下限，见分析文档） |
-| 索引构建（含名字+拼音两套 n-gram） | ✅ 总计 ~21.6s；写盘 0.15s；峰值 RSS ~700MB（见限制） |
-| 查询引擎 v4（加速槽/倒排/前缀/拼音/精确总数） | ✅ 见上表；`me diffquery` 1350 项零差异 |
+| 索引构建（多线程 n-gram，8 线程） | ✅ 总计 15.2–15.9s（爬取 12.5 + gram 2.6）；写盘 0.17s；峰值 RSS ~790MB |
+| 查询引擎 v4（加速槽/倒排/前缀/拼音/类型 CSR/精确总数） | ✅ 见上表；`me diffquery` 1182 项零差异 |
 | FSEvents 增量 + overlay/journal | ✅ 增删改名/子树 0.12–0.33s；重启回放 |
 | 后台重建 + 原子切换、丢事件自愈 | ✅ `/rebuild`；重建期间查询不中断 |
 | HTTP API（keep-alive、TCP_NODELAY、单次写） | ✅ `/search` `/health` `/stats` `/pause` `/resume` `/rebuild` |
@@ -82,7 +87,7 @@ sh scripts/install.sh     # 构建 daemon + 托盘，安装两个 LaunchAgent
 ```
 me serve [--port N] [--rebuild] [--root P]...   常驻服务（首次自动建索引）
 me index [--root P]...                          重建索引并重置 journal/state
-me diffquery [--n N]                            新旧引擎对拍（需已有索引）
+me diffquery [--n N]                            新旧引擎对拍（需已有索引，1182 项）
 me qstat <term>...                              打印词项倒排规模与稳态耗时（诊断）
 me search / bench / verify / attrs / roots      开发与回归工具
 ```
@@ -104,7 +109,7 @@ GET /pause | /resume | /rebuild
 
 ## 数据文件
 
-`index.bin`（v7 分区表，330MB）· `journal.bin`（varint 增量）· `state.txt`（event id + journal 有效长度）· `endpoint.json` · `rebuild.flag` · `instance.lock`。旧版本/损坏索引启动时自动重建；journal 越界记录回放时截断，不 panic。
+`index.bin`（v8 分区表，357MB）· `journal.bin`（varint 增量）· `state.txt`（event id + journal 有效长度）· `endpoint.json` · `rebuild.flag` · `instance.lock`。旧版本/损坏索引启动时自动重建；journal 越界记录回放时截断，不 panic。
 
 ## 目录
 
@@ -112,7 +117,7 @@ GET /pause | /resume | /rebuild
 src/sys.rs      getattrlistbulk FFI 与记录解析
 src/crawl.rs    并行爬取（任务队列、目录 fd 传递、局部名字驻留）
 src/ngram.rs    n-gram 构建（FxHash、1..4 字节倒排、加速槽、拼音重叠计数）与只读视图
-src/index.rs    v7 分区表格式、mmap、构建、前后缀表、LiveIndex
+src/index.rs    v8 分区表格式、mmap、构建、前后缀表、kind CSR、LiveIndex
 src/overlay.rs  overlay（添加/墓碑/更新/拼音/delta）+ journal 编解码与越界截断
 src/watch.rs    FSEvents 回调（重建期缓存事件）→ apply_batch → 幂等 diff
 src/query.rs    v4 快路径（加速槽/倒排/前缀/拼音）+ 遗留通用引擎（多词/过滤）
@@ -125,9 +130,9 @@ scripts/        安装/卸载
 
 ## 已知限制
 
-1. **构建耗时/内存**：索引构建 21.6s（爬取 12.5s + n-gram 构建 8.5s，单线程）、峰值 RSS ~700MB（爬取 worker 表 + 构建数组 + accel/倒排缓冲并存）、文件 330MB。可优化方向：n-gram 构建多线程、逐节流式生成。
-2. **长词高扇出查询**：`config`（6530 匹配名）0.45ms、`type:dir readme` 0.7ms——与真实匹配数成正比，未预计算。
-3. **`in:~/Downloads`** 0.2ms（子树枚举 + 排序），`in:/` 仍会枚举全盘。
-4. `me index` 与运行中 daemon 并发执行会打乱 journal/state（daemon 需重启；`/rebuild` 无此问题）。已在回放端做越界截断防崩溃。
+1. **构建耗时/内存**：索引构建 15.2–15.9s（爬取 12.5s + 8 线程 n-gram 2.6s）；峰值 RSS ~790MB（多线程构建缓冲 + 最终数组并存）；文件 357MB。可优化方向：逐节流式生成、爬取与构建流水线重叠。
+2. **长词高扇出查询**：`config`（6530 匹配名）0.52ms 是逐名验证/打分的内存下限；`type:dir per`（高频 2–3 字节词 + 类型过滤）为了精确总数放弃加速槽走完整倒排，1.2ms。
+3. **`in:/`** 45ms：必须遍历全部 2.89M 条目才能给出精确 total（已改为流式 Top-K，无全量排序/大分配）。
+4. `me index` 在 daemon 运行时自动转成对 `/rebuild` 的请求并等待完成；`me serve` 第二次启动会直接退出（单实例锁）；`/pause` 期间丢失的变更仍需下次事件或重建补齐。
 5. 拼音仅对单关键词纯 ASCII 小写字母生效；`^`/`$`/过滤/多词不走拼音。
 6. 托盘 5s 轮询 `/health`；`/pause` 期间丢失的变更需等该目录下次事件或重建补齐。

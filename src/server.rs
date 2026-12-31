@@ -486,7 +486,13 @@ pub fn acquire_single_instance(dir: &Path) -> Option<std::fs::File> {
 pub fn run(port: u16, rebuild: bool, extra_roots: &[String], quiet: bool) -> std::io::Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
-    let _lock = acquire_single_instance(&dir);
+    let _lock = match acquire_single_instance(&dir) {
+        Some(f) => f,
+        None => {
+            eprintln!("[me] another instance is already running");
+            return Ok(());
+        }
+    };
 
     let idx_path = index_path();
     let jpath = journal_path();

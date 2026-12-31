@@ -55,6 +55,8 @@ pub struct Overlay {
     /// Live-entry count change per name id relative to the base index
     /// (overlay additions minus tombstones). Query totals use it to stay exact.
     pub delta: HashMap<u32, i64>,
+    /// Same delta keyed by (name id << 8 | kind) for kind-filtered totals.
+    pub delta_kind: HashMap<u64, i64>,
 }
 
 impl Overlay {
@@ -75,6 +77,7 @@ impl Overlay {
             updated: HashMap::new(),
             children_added: HashMap::new(),
             delta: HashMap::new(),
+            delta_kind: HashMap::new(),
         }
     }
 
@@ -161,8 +164,13 @@ impl Overlay {
         if self.is_deleted(eid) {
             return false;
         }
-        let nid = raw_entry(base, self, eid).name;
+        let re = raw_entry(base, self, eid);
+        let nid = re.name;
         *self.delta.entry(nid).or_insert(0) -= 1;
+        *self
+            .delta_kind
+            .entry((nid as u64) << 8 | re.kind as u64)
+            .or_insert(0) -= 1;
         if self.is_base(eid) {
             let i = eid as usize;
             self.deleted_base[i >> 6] |= 1u64 << (i & 63);
@@ -180,8 +188,13 @@ impl Overlay {
         if !self.is_deleted(eid) {
             return;
         }
-        let nid = raw_entry(base, self, eid).name;
+        let re = raw_entry(base, self, eid);
+        let nid = re.name;
         *self.delta.entry(nid).or_insert(0) += 1;
+        *self
+            .delta_kind
+            .entry((nid as u64) << 8 | re.kind as u64)
+            .or_insert(0) += 1;
         if self.is_base(eid) {
             let i = eid as usize;
             self.deleted_base[i >> 6] &= !(1u64 << (i & 63));
@@ -215,6 +228,10 @@ impl Overlay {
         self.extra_entries.entry(name_id).or_default().push(eid);
         self.children_added.entry(parent).or_default().push(eid);
         *self.delta.entry(name_id).or_insert(0) += 1;
+        *self
+            .delta_kind
+            .entry((name_id as u64) << 8 | kind as u64)
+            .or_insert(0) += 1;
         eid
     }
 

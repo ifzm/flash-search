@@ -202,8 +202,68 @@ fn parse_common(args: &[String]) -> (Vec<String>, Vec<String>) {
     (roots, rest)
 }
 
+/// Thin loopback HTTP GET; returns the response body on 200.
+fn http_get(port: u16, path: &str, token: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        path, token
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some(body.to_string())
+}
+
+fn running_daemon() -> Option<(u16, String)> {
+    let s = std::fs::read_to_string(server::endpoint_path()).ok()?;
+    let port = s
+        .split("\"port\":")
+        .nth(1)?
+        .split([',', '}'])
+        .next()?
+        .trim()
+        .parse()
+        .ok()?;
+    let token = s.split("\"token\":\"").nth(1)?.split('"').next()?.to_string();
+    Some((port, token))
+}
+
 fn cmd_index(args: &[String]) {
     let (extra_roots, _) = parse_common(args);
+    let dir = server::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    // Never rebuild underneath a live daemon: that would rewrite the journal
+    // and state files it is appending to. Ask the daemon to rebuild itself
+    // (background, atomic swap) instead.
+    let lock = server::acquire_single_instance(&dir);
+    if lock.is_none() {
+        if let Some((port, token)) = running_daemon() {
+            println!("daemon is running; asking it to rebuild in the background ...");
+            match http_get(port, "/rebuild", &token) {
+                Some(_) => {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let h = http_get(port, "/health", &token).unwrap_or_default();
+                        if !h.contains("\"rebuilding\":true") {
+                            println!("rebuild finished: {}", h);
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("daemon endpoint present but unreachable; stop it first");
+                    std::process::exit(1);
+                }
+            }
+        }
+        eprintln!("another rebuild appears to be running; try again later");
+        std::process::exit(1);
+    }
     let roots = default_roots_for(&extra_roots);
     let opts = default_opts(&roots);
     // Remember where the event history stands *before* crawling, so the
@@ -494,6 +554,10 @@ fn cmd_diffquery(args: &[String]) {
         "type:file readme", "e", "t", "7", "-", ".", "_", "README", "ReadMe", "Cargo", "src",
         "rs", "md", "a b", "报告", "设计", "\"foo bar\"", "  ", "nonexistentzzz",
         "^a", "^re", "^README", "^截", "^z", "^config", "^package", "readme$", "rs$", "报告$",
+        "type:dir config", "type:file config", "type:dir a", "type:link jt", "type:dir sjbg",
+        "type:dir package.json", "type:dir 截图", "type:dir 报告", "type:file png", "type:dir readme.txt",
+        "in:/opt/homebrew/Cellar", "in:/opt/homebrew/Cellar ext:json", "in:/usr/share type:dir",
+        "in:/usr/share readme", "in:/private/var/log", "in:/Users/ifzm/.cargo/registry type:dir",
     ];
     let mut queries: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
     let mut seed: u64 = 0x1234_5678_9abc_def0;
